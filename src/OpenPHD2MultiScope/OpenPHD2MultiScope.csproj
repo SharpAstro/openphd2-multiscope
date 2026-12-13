@@ -24,7 +24,7 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseLocalTianWen)' != 'true'">
-    <PackageReference Include="TianWen.Lib" />
+    <PackageReference Include="SharpAstro.TianWen" />
   </ItemGroup>
 
 </Project>
