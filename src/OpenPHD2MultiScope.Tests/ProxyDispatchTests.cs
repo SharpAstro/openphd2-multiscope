@@ -134,6 +134,23 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
         await _guider.Received(1).GuideAsync(1.5, 10, 60, Arg.Any<CancellationToken>());
     }
 
+    [Fact]
+    public async Task ASettleThatEndsBeforeItsLastStepIsRelayedIsStillReportedDone()
+    {
+        // As the driver does, which hands out the end of a settle once.
+        _guider.GetSettleProgressAsync(Arg.Any<CancellationToken>()).Returns(
+            new ValueTask<SettleProgress?>(SettleProgress.Of(done: true, 0, 0, 0, 0, status: 1, error: "timed out", starLocked: false)),
+            new ValueTask<SettleProgress?>((SettleProgress?)null));
+        var ct = TestContext.Current.CancellationToken;
+
+        (await _server.ToEventAsync(new ProxyServer.GuiderNotification.StateChanged("Settling", "Unknown"), ct)).ShouldBeNull();
+        var done = await _server.ToEventAsync(new ProxyServer.GuiderNotification.StateChanged("SettleDone", "Unknown"), ct);
+
+        var settleDone = done.ShouldBeOfType<SettleDoneEvent>();
+        settleDone.Status.ShouldBe(1);
+        settleDone.Error.ShouldBe("timed out");
+    }
+
     [Theory]
     [InlineData("""{"method":"dither","params":{"amount":5},"id":1}""")]
     [InlineData("""{"method":"dither","params":{"amount":-1,"settle":{"pixels":1.5,"time":10,"timeout":60}},"id":1}""")]
