@@ -39,6 +39,18 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task APixelScalePhd2DoesNotKnowIsNullAsInItsOwnAnswer()
+    {
+        _guider.PixelScaleAsync(Arg.Any<CancellationToken>()).Returns(double.NaN);
+        var client = await ConnectAsync();
+
+        var reply = await HandleAsync(client, """{"method":"get_pixel_scale","id":4}""");
+
+        reply.TryGetProperty("error", out _).ShouldBeFalse();
+        reply.GetProperty("result").ValueKind.ShouldBe(JsonValueKind.Null);
+    }
+
+    [Fact]
     public async Task AnUnsupportedMethodIsAnErrorNotSilence()
     {
         var client = await ConnectAsync();

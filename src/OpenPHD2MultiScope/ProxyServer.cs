@@ -110,7 +110,7 @@ internal sealed class ProxyServer
     }
 
     /// <summary>Keeps the link to PHD2 up: connect, watch, and on loss drop every client and reconnect.</summary>
-    private async Task SuperviseGuiderAsync(CancellationToken cancellationToken)
+    internal async Task SuperviseGuiderAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -140,6 +140,11 @@ internal sealed class ProxyServer
             {
                 _logger.LogWarning("Lost the connection to PHD2; closing every client and reconnecting");
                 CloseAllClients("PHD2 went away");
+
+                // Otherwise the driver has PHD2 connect its equipment again with the next connection, and does not connect
+                // while that fails: with the camera unplugged no program would get in, and PHD2 would be told to try every
+                // 5 s. Whether the equipment is to be connected is for the programs to say.
+                await _guider.DisconnectAsync(cancellationToken).ConfigureAwait(false);
             }
         }
     }
@@ -321,8 +326,19 @@ internal sealed class ProxyServer
 
             case "get_pixel_scale":
                 {
+                    // NaN: PHD2 was not told the focal length or the pixel size. Its own answer is then null.
                     var scale = await _guider.PixelScaleAsync(ct).ConfigureAwait(false);
-                    return RpcResponse.Result(id, w => w.WriteNumberValue(scale));
+                    return RpcResponse.Result(id, w =>
+                    {
+                        if (double.IsNaN(scale))
+                        {
+                            w.WriteNullValue();
+                        }
+                        else
+                        {
+                            w.WriteNumberValue(scale);
+                        }
+                    });
                 }
 
             case "get_exposure":

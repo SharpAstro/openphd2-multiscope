@@ -40,7 +40,9 @@ jobs:
       run: dotnet test --project src/OpenPHD2MultiScope.Tests -c $BUILD_CONF --no-build
 
   # Two clients against the proxy in front of a real PHD2 (its simulator camera and mount, on a
-  # virtual screen): greeting, queries, calibrating and guiding, one shared dither, a shared stop.
+  # virtual screen): greeting, queries, calibrating and guiding, one shared dither, a shared stop, and
+  # a PHD2 that is closed and started again. The proxy is a native program, as the released ones are:
+  # what the compiler left out by mistake is missed only when that runs.
   # See tests/e2e/run.sh. About 5 minutes, most of it the simulator calibrating.
   e2e:
     runs-on: ubuntu-latest
@@ -54,7 +56,7 @@ jobs:
         DEBIAN_FRONTEND: noninteractive
       run: |
         apt-get update
-        apt-get install -y --no-install-recommends software-properties-common gpg-agent ca-certificates curl git libicu-dev python3
+        apt-get install -y --no-install-recommends software-properties-common gpg-agent ca-certificates curl git libicu-dev python3 clang zlib1g-dev
         add-apt-repository -y ppa:mutlaqja/ppa
         add-apt-repository -y ppa:pch/phd2
         apt-get update
@@ -63,10 +65,10 @@ jobs:
     - uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 10.0.x
-    - name: Build
-      run: dotnet build src/OpenPHD2MultiScope -c $BUILD_CONF
+    - name: Publish (native AOT)
+      run: dotnet publish src/OpenPHD2MultiScope -c $BUILD_CONF -r linux-x64 -o publish
     - name: End-to-end checks
-      run: bash tests/e2e/run.sh src/OpenPHD2MultiScope/bin/$BUILD_CONF/net10.0/openphd2-multiscope e2e-logs
+      run: bash tests/e2e/run.sh publish/openphd2-multiscope e2e-logs
     - name: Upload logs (PHD2's, the proxy's, a screenshot)
       if: always()
       uses: actions/upload-artifact@v7
