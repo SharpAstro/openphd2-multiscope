@@ -3,30 +3,35 @@
 Needs a running PHD2 whose profile uses the simulator camera and mount (see phd2-simulator.cfg), and
 the proxy in front of it. Exits non-zero when any check fails, so CI can gate on it.
 
-    python e2e.py [proxy-port]      # default 4410
+    python e2e.py [proxy-port] [--close-phd2]      # default 4410
+
+--close-phd2 also closes PHD2 at the end, and waits a minute for it to be started again, as run.sh does.
 """
 import json, socket, sys, threading, time
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 4410
+ports = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
+PORT = int(ports[0]) if ports else 4410
+PHD2_PORT = 4400
 failures = []
 
 
 class Client:
-    def __init__(self, name):
+    def __init__(self, name, port=PORT):
         self.name = name
-        self.sock = self._connect()
+        self.sock = self._connect(port)
         self.sock.settimeout(None)  # the connect timeout would otherwise end the reader on a quiet stretch
         self.file = self.sock.makefile("r", encoding="utf-8", newline="\r\n")
         self.events, self.replies, self.lock = [], {}, threading.Lock()
+        self.closed = threading.Event()
         self.next_id = 0
         threading.Thread(target=self._read, daemon=True).start()
 
     @staticmethod
-    def _connect(attempts=60):
+    def _connect(port, attempts=60):
         # The proxy refuses clients until it has PHD2's greeting, so the first tries may be closed at once.
         for _ in range(attempts):
             try:
-                sock = socket.create_connection(("127.0.0.1", PORT), timeout=5)
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5)
                 sock.settimeout(5)
                 first = sock.recv(1, socket.MSG_PEEK)
                 if first:
@@ -35,7 +40,7 @@ class Client:
             except OSError:
                 pass
             time.sleep(1)
-        raise ConnectionError(f"no greeting from the proxy on port {PORT}")
+        raise ConnectionError(f"no greeting on port {port}")
 
     def _read(self):
         try:
@@ -48,6 +53,7 @@ class Client:
                         self.replies[msg.get("id")] = msg
         except Exception:  # socket closed
             pass
+        self.closed.set()
 
     def call(self, method, params=None, timeout=60):
         self.next_id += 1
@@ -138,6 +144,14 @@ b.sock.shutdown(socket.SHUT_RDWR)
 b.sock.close()
 check("B leaving completes A's stop", a.wait_state("Stopped", timeout=30))
 print("A events:", a.event_names(), flush=True)
+
+if "--close-phd2" in sys.argv[1:]:
+    Client("PHD2 itself", PHD2_PORT).call("shutdown")
+    check("closing PHD2 ends the program's connection", a.closed.wait(30))
+    c = Client("C")  # is let in once PHD2 is back
+    phd2 = Client("PHD2 itself", PHD2_PORT)
+    check("the proxy did not have PHD2 connect its equipment again", phd2.call("get_connected").get("result") is False)
+    check("a program does", "error" not in c.call("set_connected", [True]) and phd2.call("get_connected").get("result") is True)
 
 print(f"\n{len(failures)} failed" if failures else "\nall checks passed", flush=True)
 sys.exit(1 if failures else 0)
