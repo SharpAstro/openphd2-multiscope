@@ -84,3 +84,9 @@ To run it by hand, start PHD2 with a simulator profile and "Enable Server" on, r
 ```
 python tests/e2e/e2e.py 4410
 ```
+
+## License
+
+GNU Affero General Public License, version 3 or later, see [LICENSE](LICENSE). TianWen has the same, and
+is linked into the program. [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) names what else is, and
+`SOURCE.txt` in each release archive says where the exact source of that build is, TianWen's included.
