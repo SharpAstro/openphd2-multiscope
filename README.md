@@ -7,7 +7,8 @@ of them asked, so no program's dither ruins another's exposure.
 It drives PHD2 through [TianWen](https://github.com/SharpAstro/tianwen)'s PHD2 driver, but you do not
 need TianWen to use it: it is one native program, and there is nothing to install. The
 [releases](https://github.com/SharpAstro/openphd2-multiscope/releases) have it for Windows, Linux and macOS
-(on Linux and macOS with a small library that has to stay beside it).
+(on Linux and macOS with a small library that has to stay beside it). The one for macOS can appear there some
+time after the others.
 
 ## Usage
 

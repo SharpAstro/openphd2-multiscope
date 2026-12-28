@@ -91,13 +91,11 @@ jobs:
             rid: linux-x64
           - os: ubuntu-24.04-arm
             rid: linux-arm64
-          - os: macos-latest
-            rid: osx-arm64
     runs-on: ${{ matrix.os }}
-    defaults:
+    defaults: &publish-defaults
       run:
         shell: bash
-    steps:
+    steps: &publish-steps
     - uses: actions/checkout@v7
     - uses: actions/setup-dotnet@v6
       with:
@@ -141,12 +139,27 @@ jobs:
         path: openphd2-multiscope-*
         retention-days: 5
 
+  # The same for macOS, in a job of its own because a release does not wait for it. GitHub does not always have a Mac
+  # free, and cancels a job that got none within 15 minutes. "Re-run failed jobs" then builds the file and adds it.
+  publish-mac:
+    needs: [ build, e2e ]
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            rid: osx-arm64
+    runs-on: ${{ matrix.os }}
+    defaults: *publish-defaults
+    steps: *publish-steps
+
   release:
     needs: publish
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
     - uses: actions/checkout@v7
     - uses: actions/setup-dotnet@v6
@@ -162,11 +175,32 @@ jobs:
         echo "VERSION_PREFIX=${MM}.${{ github.run_number }}" >> "$GITHUB_ENV"
     - uses: actions/download-artifact@v8
       with:
-        # Only the archives: the run also holds e2e-logs, which is not for the release.
-        pattern: openphd2-multiscope-*
+        # Only the archives: the run also holds e2e-logs, which is not for the release. And not the one for macOS, which
+        # can be there by now: release-mac adds it.
+        pattern: openphd2-multiscope-{win,linux}-*
         path: dist
         merge-multiple: true
     - name: Create GitHub release
+      id: release
       env:
         GH_TOKEN: ${{ github.token }}
-      run: gh release create "v${VERSION_PREFIX}" dist/* --target "${{ github.sha }}" --title "v${VERSION_PREFIX}" --generate-notes
+      run: |
+        gh release create "v${VERSION_PREFIX}" dist/* --target "${{ github.sha }}" --title "v${VERSION_PREFIX}" --generate-notes
+        echo "tag=v${VERSION_PREFIX}" >> "$GITHUB_OUTPUT"
+
+  release-mac:
+    needs: [ release, publish-mac ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: openphd2-multiscope-osx-arm64
+        path: dist
+    - name: Add the macOS archive to the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      # --clobber, since an upload that broke off can leave an empty file of that name behind.
+      run: gh release upload "${{ needs.release.outputs.tag }}" dist/* --clobber
