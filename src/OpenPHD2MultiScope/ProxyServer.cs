@@ -41,7 +41,6 @@ internal sealed class ProxyServer
     private string _appState = "Stopped";
     private double _pixelScale = double.NaN;
     private int _guideFrame;
-    private SettleProgress? _settled;
     private int _ready;
     private CancellationToken _stopping;
 
@@ -66,7 +65,11 @@ internal sealed class ProxyServer
         _disconnectEquipment = new("set_connected", options.SharedCommandTimeout, (_, ct) => _guider.DisconnectEquipmentAsync(ct));
         _sharedCommands = [_dither, _stopCapture, _loop, _pause, _disconnectEquipment];
 
-        _guider.GuiderStateChangedEvent += (_, e) => _notifications.Writer.TryWrite(new GuiderNotification.StateChanged(e.Event, e.AppState));
+        _guider.GuiderStateChangedEvent += (_, e) => _notifications.Writer.TryWrite(e.Event is "Settling" or "SettleDone"
+            // Asked for right here, not where the queue is read: a client that takes its writes slowly holds that up for
+            // seconds, and the driver knows only the newest settle, and hands out the end of one once.
+            ? new GuiderNotification.Settle(_guider.GetSettleProgressAsync(_stopping).AsTask())
+            : new GuiderNotification.StateChanged(e.Event, e.AppState));
         _guider.GuideCorrectionEvent += (_, e) =>
         {
             if (e.RaError is { } ra && e.DecError is { } dec)
@@ -78,6 +81,8 @@ internal sealed class ProxyServer
     }
 
     internal IReadOnlyCollection<int> ConnectedClientIds => [.. _clients.Keys];
+
+    internal ChannelReader<GuiderNotification> Notifications => _notifications.Reader;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -545,6 +550,14 @@ internal sealed class ProxyServer
                     return scale > 0 ? ToGuideStep(step, scale, Interlocked.Increment(ref _guideFrame)) : null;
                 }
 
+            case GuiderNotification.Settle(var progress):
+                return await progress.ConfigureAwait(false) switch
+                {
+                    { Done: true } ended => new SettleDoneEvent(ended.Status, ended.Error is { Length: > 0 } error ? error : null),
+                    { } settling => new SettlingEvent(settling.Distance, settling.Time, settling.SettleTime, settling.StarLocked),
+                    null => null,
+                };
+
             case GuiderNotification.StateChanged(var name, var appState):
                 if (appState is { Length: > 0 } and not "Unknown")
                 {
@@ -561,29 +574,6 @@ internal sealed class ProxyServer
                 {
                     case "AppState":
                         return new AppStateEvent(Volatile.Read(ref _appState));
-
-                    case "Settling":
-                        switch (await _guider.GetSettleProgressAsync(cancellationToken).ConfigureAwait(false))
-                        {
-                            case { Done: false } progress:
-                                return new SettlingEvent(progress.Distance, progress.Time, progress.SettleTime, progress.StarLocked);
-
-                            // It has ended meanwhile: a client that takes its writes slowly holds up this queue. The driver
-                            // hands out the end once, so it is kept for the "SettleDone" further back.
-                            case { } ended:
-                                _settled = ended;
-                                return null;
-
-                            default:
-                                return null;
-                        }
-
-                    case "SettleDone":
-                        {
-                            var settled = await _guider.GetSettleProgressAsync(cancellationToken).ConfigureAwait(false) ?? _settled;
-                            _settled = null;
-                            return settled is null ? null : new SettleDoneEvent(settled.Status, settled.Error is { Length: > 0 } error ? error : null);
-                        }
 
                     case "GuideStep" or "Version":
                         // GuideStep comes through GuideCorrectionEvent with its errors; a client got Version on connect.
@@ -713,6 +703,8 @@ internal sealed class ProxyServer
     internal abstract record GuiderNotification
     {
         public sealed record StateChanged(string Name, string AppState) : GuiderNotification;
+        /// <summary>How far a settle had come, or how it ended, when PHD2 said so.</summary>
+        public sealed record Settle(Task<SettleProgress?> Progress) : GuiderNotification;
         /// <summary>Errors in arcseconds and signed pulses in ms (positive West, North), as TianWen reports them.</summary>
         public sealed record GuideStep(double RaErrorArcsec, double DecErrorArcsec, double RaPulseMs, double DecPulseMs) : GuiderNotification;
     }
