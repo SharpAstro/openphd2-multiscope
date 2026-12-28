@@ -41,6 +41,7 @@ internal sealed class ProxyServer
     private string _appState = "Stopped";
     private double _pixelScale = double.NaN;
     private int _guideFrame;
+    private SettleProgress? _settled;
     private int _ready;
     private CancellationToken _stopping;
 
@@ -529,7 +530,7 @@ internal sealed class ProxyServer
         }
     }
 
-    private async ValueTask<PhdEvent?> ToEventAsync(GuiderNotification notification, CancellationToken cancellationToken)
+    internal async ValueTask<PhdEvent?> ToEventAsync(GuiderNotification notification, CancellationToken cancellationToken)
     {
         switch (notification)
         {
@@ -561,14 +562,28 @@ internal sealed class ProxyServer
                     case "AppState":
                         return new AppStateEvent(Volatile.Read(ref _appState));
 
-                    case "Settling" or "SettleDone":
-                        if (await _guider.GetSettleProgressAsync(cancellationToken).ConfigureAwait(false) is not { } progress)
+                    case "Settling":
+                        switch (await _guider.GetSettleProgressAsync(cancellationToken).ConfigureAwait(false))
                         {
-                            return null;
+                            case { Done: false } progress:
+                                return new SettlingEvent(progress.Distance, progress.Time, progress.SettleTime, progress.StarLocked);
+
+                            // It has ended meanwhile: a client that takes its writes slowly holds up this queue. The driver
+                            // hands out the end once, so it is kept for the "SettleDone" further back.
+                            case { } ended:
+                                _settled = ended;
+                                return null;
+
+                            default:
+                                return null;
                         }
-                        return name is "SettleDone"
-                            ? new SettleDoneEvent(progress.Status, progress.Error is { Length: > 0 } error ? error : null)
-                            : new SettlingEvent(progress.Distance, progress.Time, progress.SettleTime, progress.StarLocked);
+
+                    case "SettleDone":
+                        {
+                            var settled = await _guider.GetSettleProgressAsync(cancellationToken).ConfigureAwait(false) ?? _settled;
+                            _settled = null;
+                            return settled is null ? null : new SettleDoneEvent(settled.Status, settled.Error is { Length: > 0 } error ? error : null);
+                        }
 
                     case "GuideStep" or "Version":
                         // GuideStep comes through GuideCorrectionEvent with its errors; a client got Version on connect.
