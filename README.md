@@ -11,7 +11,7 @@ need TianWen to use it: it is one native program, and there is nothing to instal
 
 ## Usage
 
-1. Start PHD2 as usual (with "Enable Server" on, the default).
+1. Start PHD2 as usual (with "Enable Server" on, the default) and connect its equipment.
 2. Run `openphd2-multiscope`.
 3. In each imaging program, point the PHD2 guider at port **4410** instead of 4400.
 
@@ -54,8 +54,11 @@ TianWen's driver does not report (`LockPositionSet`'s X/Y, `Alert`'s message) ar
 
 If PHD2 goes away, because it was closed or crashed, or because it hangs and left a request without an
 answer for 30 s, the proxy closes every program's connection, as PHD2 itself would, and tries every 5 s to
-reach it again. Until then it takes no connections. It does not have a PHD2 that came back connect its
-equipment: that is for a program to ask, or for you to do in PHD2.
+reach it again. Until then it takes no connections.
+
+After PHD2 was started again, connect its equipment in PHD2. The proxy does not do that by itself, and a
+program may not either: `get_connected` is answered with `true` as soon as the proxy has PHD2, so a program
+that asks that first, as N.I.N.A. does, sees no need to connect anything.
 
 ## Building
 
