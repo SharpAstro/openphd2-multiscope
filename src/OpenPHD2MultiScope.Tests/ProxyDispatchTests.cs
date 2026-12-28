@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Shouldly;
 using TianWen.Lib.Devices.Guider;
+using TianWen.Lib.Devices.OpenPHD2;
 using Xunit;
 
 namespace TianWen.OpenPHD2MultiScope.Tests;
@@ -135,20 +136,38 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task ASettleThatEndsBeforeItsLastStepIsRelayedIsStillReportedDone()
+    public async Task EverySettleIsReportedWithItsOwnEndHoweverLateItIsRelayed()
     {
-        // As the driver does, which hands out the end of a settle once.
-        _guider.GetSettleProgressAsync(Arg.Any<CancellationToken>()).Returns(
-            new ValueTask<SettleProgress?>(SettleProgress.Of(done: true, 0, 0, 0, 0, status: 1, error: "timed out", starLocked: false)),
-            new ValueTask<SettleProgress?>((SettleProgress?)null));
-        var ct = TestContext.Current.CancellationToken;
+        // As the driver does: it knows only the newest settle, and hands out the end of one once.
+        SettleProgress? newest = null;
+        var phd2 = new OpenPHD2GuiderDevice(new Uri("Guider://OpenPHD2GuiderDevice/localhost/1"));
+        _guider.GetSettleProgressAsync(Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            var progress = newest;
+            newest = progress is { Done: true } ? null : progress;
+            return new ValueTask<SettleProgress?>(progress);
+        });
+        void Phd2Says(string name, SettleProgress progress)
+        {
+            newest = progress;
+            _guider.GuiderStateChangedEvent += Raise.EventWith(_guider, new GuiderStateChangedEventArgs(phd2, name, "Unknown"));
+        }
 
-        (await _server.ToEventAsync(new ProxyServer.GuiderNotification.StateChanged("Settling", "Unknown"), ct)).ShouldBeNull();
-        var done = await _server.ToEventAsync(new ProxyServer.GuiderNotification.StateChanged("SettleDone", "Unknown"), ct);
+        Phd2Says("Settling", Step(distance: 4));
+        Phd2Says("SettleDone", End(status: 1, "timed out"));
+        Phd2Says("Settling", Step(distance: 2));
+        Phd2Says("SettleDone", End(status: 0, null));
 
-        var settleDone = done.ShouldBeOfType<SettleDoneEvent>();
-        settleDone.Status.ShouldBe(1);
-        settleDone.Error.ShouldBe("timed out");
+        // Only now does the queue move on.
+        (await RelayNextAsync()).ShouldBeOfType<SettlingEvent>().Distance.ShouldBe(4);
+        var first = (await RelayNextAsync()).ShouldBeOfType<SettleDoneEvent>();
+        (first.Status, first.Error).ShouldBe((1, "timed out"));
+        (await RelayNextAsync()).ShouldBeOfType<SettlingEvent>().Distance.ShouldBe(2);
+        var second = (await RelayNextAsync()).ShouldBeOfType<SettleDoneEvent>();
+        (second.Status, second.Error).ShouldBe((0, null));
+
+        static SettleProgress Step(double distance) => SettleProgress.Of(done: false, distance, 1.5, 1, 10, status: 0, error: null, starLocked: true);
+        static SettleProgress End(int status, string? error) => SettleProgress.Of(done: true, 0, 0, 0, 0, status, error, starLocked: false);
     }
 
     [Theory]
@@ -173,6 +192,13 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
         text.ShouldEndWith("\r\n");
         using var doc = JsonDocument.Parse(text);
         return doc.RootElement.Clone();
+    }
+
+    /// <summary>Takes the next thing the driver said off the queue, as the server does, and gives what the clients get of it.</summary>
+    private async Task<PhdEvent?> RelayNextAsync()
+    {
+        _server.Notifications.TryRead(out var notification).ShouldBeTrue();
+        return await _server.ToEventAsync(notification.ShouldNotBeNull(), TestContext.Current.CancellationToken);
     }
 
     /// <summary>A real loopback connection, so a <see cref="ClientConnection"/> has a socket.</summary>
