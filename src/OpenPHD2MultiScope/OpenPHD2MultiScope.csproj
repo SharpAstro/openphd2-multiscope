@@ -16,6 +16,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- What is referenced here, and what TianWen's PHD2 driver brings along, is linked into the program, so
+         THIRD-PARTY-NOTICES.txt has to name it. -->
     <PackageReference Include="Microsoft.Extensions.Hosting" />
   </ItemGroup>
 

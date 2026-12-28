@@ -115,8 +115,21 @@ jobs:
     - name: Archive
       run: |
         cd publish
-        rm -f *.pdb *.dbg
-        cp ../README.md .
+        rm -rf *.pdb *.dbg *.dSYM
+        cp ../README.md ../LICENSE .
+        # TianWen and .NET bring lists of the work of others in them. They change with the version, so they are taken from
+        # the packages that this was built with.
+        TIANWEN=$(echo ~/.nuget/packages/sharpastro.tianwen/*)
+        {
+          cat ../THIRD-PARTY-NOTICES.txt; printf '\n\n'
+          cat "$TIANWEN/NOTICE"; printf '\n\n'
+          cat ~/.nuget/packages/microsoft.dotnet.ilcompiler/*/THIRD-PARTY-NOTICES.TXT
+        } | tr -d '\r' > THIRD-PARTY-NOTICES.txt
+        # The AGPL wants the source to be found. Which TianWen is linked in is known only here, since its pin floats.
+        COMMIT=$(grep -o 'commit="[0-9a-f]*"' "$TIANWEN"/*.nuspec | cut -d'"' -f2)
+        printf '%s\n' "The source of this program:" "" \
+          "openphd2-multiscope ${VERSION_PREFIX}" "https://github.com/${{ github.repository }}/tree/${{ github.sha }}" "" \
+          "SharpAstro.TianWen ${TIANWEN##*/}, which is linked into it" "https://github.com/SharpAstro/tianwen/tree/$COMMIT" > SOURCE.txt
         if [[ "${{ matrix.rid }}" == win-* ]]; then
           7z a "../openphd2-multiscope-${VERSION_PREFIX}-${{ matrix.rid }}.zip" .
         else
