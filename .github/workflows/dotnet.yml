@@ -68,12 +68,19 @@ jobs:
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        apt-get update
-        apt-get install -y --no-install-recommends software-properties-common gpg-agent ca-certificates curl git libicu-dev python3 clang zlib1g-dev
+        # Ubuntu's servers do not all get an update at the same time: one listed a package that it did not have yet, an hour
+        # after that came out (404 on 2026-12-29). With the lists read again, another server answers.
+        install() {
+          for pause in 60 0; do
+            apt-get update && apt-get install -y --no-install-recommends "$@" && return
+            sleep "$pause"
+          done
+          return 1
+        }
+        install software-properties-common gpg-agent ca-certificates curl git libicu-dev python3 clang zlib1g-dev
         add-apt-repository -y ppa:mutlaqja/ppa
         add-apt-repository -y ppa:pch/phd2
-        apt-get update
-        apt-get install -y --no-install-recommends phd2 xvfb imagemagick
+        install phd2 xvfb imagemagick
     - uses: actions/checkout@v7
     - uses: actions/setup-dotnet@v6
       with:
