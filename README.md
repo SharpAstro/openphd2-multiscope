@@ -12,8 +12,8 @@ time after the others.
 
 ## Usage
 
-1. Start PHD2 as usual (with "Enable Server" on, the default) and connect its equipment.
-2. Run `openphd2-multiscope`.
+1. Start PHD2 as usual (with "Enable Server" on, the default).
+2. Run `openphd2-multiscope`, on the computer that the imaging programs run on.
 3. In each imaging program, point the PHD2 guider at port **4410** instead of 4400.
 
 ```
@@ -33,19 +33,52 @@ openphd2-multiscope [--phd2-host localhost] [--phd2-instance 1] [--listen 127.0.
 The guider is shared, so a command one program sends can disturb the others. The proxy sorts the
 commands into two kinds:
 
-- **Shared: acts once every connected program asked** (or `--shared-timeout` passed): `dither`,
+- **Shared: acts once every program asked** (or `--shared-timeout` passed): `dither`,
   `stop_capture`, `loop`, `set_paused` (pausing), `set_connected` (disconnecting). Each program gets
   its reply at once, as PHD2 would answer it; the events it waits for (`SettleBegin` ... `SettleDone`
-  after a dither) arrive when the last program asks. A program that disconnects stops being waited for.
-- **Immediate: acts at once**: `guide` (if PHD2 is already guiding, it only settles again),
-  unpausing, connecting, and the queries `get_app_state`, `get_connected`, `get_pixel_scale`,
-  `get_exposure`, `get_camera_frame_size`, `get_profiles`, `get_profile`.
+  after a dither) arrive when the last program asks. `stop_capture` and `loop` wait for nobody where PHD2
+  guides for nobody.
+- **Immediate: acts at once**: `guide`, unpausing, connecting, `find_star`, `set_profile`, and every
+  query (`get_...`). The answer is PHD2's own. None of these disturbs the others: if PHD2 is already
+  guiding, `guide` only settles again, without the new calibration that a program may ask for with it.
+  PHD2 itself refuses `find_star` while it guides, and `set_profile` while its equipment is connected.
 
-Any other method gets a JSON-RPC "method not found" error straight away rather than no answer.
+Any other method, such as `clear_calibration`, `set_exposure` or `set_lock_shift_params`, would change the
+guiding under the other programs. It gets an error straight away; set such things in PHD2 itself.
 
-**Tip:** dither every N frames in each program so that they reach their dither at about the same
-time (same exposure length, or a multiple), or a program whose exposure ended first waits for the
-others, and may hit its own settle timeout. `--shared-timeout` bounds that wait.
+PHD2 takes one start of the guiding at a time. A program that asks for it while another's is under way
+joins that one: they calibrate and settle together.
+
+**Dither at about the same time** in each program (same exposure length, or a multiple). A program whose
+exposure ended first waits for the others, and after its own settle timeout it gives up and goes on. The
+dither then comes in the middle of its next exposure. So set that timeout longer than the longest exposure of
+the other programs.
+
+**A program that is done is not waited for.** That is one that disconnected, or that asked to stop guiding: the
+others guide and dither on without it, until it uses the guiding again. One that only falls silent is waited
+for, for ever if need be. So have every sequence end with stopping the guiding, or `--shared-timeout` bound the
+wait: the shared command then happens anyway, whatever it does to the exposures of the others.
+
+### How the proxy tells programs apart
+
+By the process at the other end of a connection, since N.I.N.A. up to 3.2 opens a new connection for every
+request. It can see that only on the computer it runs on itself, and not on macOS. Elsewhere it takes each
+connection for a program of its own, and still knows a N.I.N.A. up to 3.2 by the connection that it only listens
+on. Only two of those on one other computer look the same: the proxy then waits for ever rather than dither into
+an exposure, and says so in its log. Run it on that computer.
+
+### N.I.N.A.
+
+3.2 and the nightlies of 3.3 were tested, by their own PHD2 client code in front of a real PHD2 (see
+[below](#end-to-end-checks-against-a-real-phd2)), not as the whole program. In particular:
+
+- N.I.N.A. connects PHD2's equipment by itself when its guider connects.
+- "Settle Timeout" is the one to set longer than the other programs' exposures. N.I.N.A. waits 10 s more than that.
+- Its "Stop Guiding" waits until PHD2 has stopped, so until all the other programs have asked for it, too. For that
+  reason leave "AF Disable Guiding" and "Disable guiding during filter change" off: they stop the guiding for a moment.
+- When it goes to select a guide star, after a meridian flip, and PHD2 already guides for another program, it shows
+  "could not find star", and goes on with the star that PHD2 guides on.
+- Tracking a comet by shifting PHD2's lock position does not go through the proxy.
 
 ## What is relayed
 
@@ -57,9 +90,8 @@ If PHD2 goes away, because it was closed or crashed, or because it hangs and lef
 answer for 30 s, the proxy closes every program's connection, as PHD2 itself would, and tries every 5 s to
 reach it again. Until then it takes no connections.
 
-After PHD2 was started again, connect its equipment in PHD2. The proxy does not do that by itself, and a
-program may not either: `get_connected` is answered with `true` as soon as the proxy has PHD2, so a program
-that asks that first, as N.I.N.A. does, sees no need to connect anything.
+A PHD2 that was started again does not have its equipment connected. The proxy leaves that to the programs:
+N.I.N.A., for one, looks for it when its guider connects.
 
 ## Building
 
@@ -68,6 +100,7 @@ Needs the .NET 10 SDK (10.0.403 or later; see `global.json`).
 ```
 dotnet build
 dotnet test --project src/OpenPHD2MultiScope.Tests
+dotnet run --project src/OpenPHD2MultiScope.Tests -- -explicit only    # those that ask the system, too
 dotnet publish src/OpenPHD2MultiScope -c Release -r win-x64    # one native executable
 ```
 
@@ -76,17 +109,26 @@ With a clone of `tianwen` next to this one, the build uses TianWen.Lib's source;
 
 ### End-to-end checks against a real PHD2
 
-`tests/e2e/e2e.py` connects two clients to the proxy in front of a real PHD2 using its simulator
-camera and mount, and checks the greeting, the queries, guiding, that a dither waits for both
-clients and happens once, that a stop waits for both, and with `--close-phd2` that the proxy notices when
-PHD2 is closed and comes back when it is started again. CI runs it on every push, before
-publishing, through `tests/e2e/run.sh` (Linux: PHD2 on a virtual screen, with the profile in
-`tests/e2e/phd2-simulator.cfg`), with the proxy as a native program like the released ones.
+Two scripts use the proxy in front of a real PHD2 with its simulator camera and mount:
 
-To run it by hand, start PHD2 with a simulator profile and "Enable Server" on, run the proxy, and:
+- `tests/e2e/e2e.py` connects two plain clients, and checks the greeting, the queries, guiding, that a dither
+  waits for both clients and happens once, that a stop waits for both, and with `--close-phd2` that the proxy
+  notices when PHD2 is closed and comes back when it is started again.
+- `tests/e2e/nina.py` runs a night of two N.I.N.A.s: they connect and start at the same time, one dithers more
+  often than the other and is done later, flips its mount, and the other comes back. They are N.I.N.A.'s own PHD2
+  client, built by `tests/e2e/nina/build.sh` from N.I.N.A.'s files as they are at a given commit, with stubs for
+  what those need of the rest of N.I.N.A.
+
+CI runs both on every push, before publishing, through `tests/e2e/run.sh` (Linux: PHD2 on a virtual screen, with
+the profile in `tests/e2e/phd2-simulator.cfg`), `nina.py` once for the release of N.I.N.A. and once for a nightly, and
+with the proxy as a native program like the released ones.
+
+To run them by hand, start PHD2 with a simulator profile and "Enable Server" on, run the proxy, and:
 
 ```
-python tests/e2e/e2e.py 4410
+python tests/e2e/e2e.py
+tests/e2e/nina/build.sh nina
+python tests/e2e/nina.py nina/3.2/nina-client.dll
 ```
 
 ## License

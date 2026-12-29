@@ -18,7 +18,16 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # On Windows too: which program a connection comes from is asked of the system, and N.I.N.A. runs only there.
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
     - uses: actions/checkout@v7
     - uses: actions/setup-dotnet@v6
@@ -38,12 +47,16 @@ jobs:
       run: dotnet build -c $BUILD_CONF --no-restore -p:Version=${VERSION_PREFIX}${VERSION_REV}${VERSION_HASH} -p:FileVersion=${VERSION_PREFIX}.${VERSION_REV} -p:ContinuousIntegrationBuild=true
     - name: Test
       run: dotnet test --project src/OpenPHD2MultiScope.Tests -c $BUILD_CONF --no-build
+    # Explicit tests, so named here: they open connections, and ask this system for the program behind them.
+    - name: Test against the system
+      run: dotnet run --project src/OpenPHD2MultiScope.Tests -c $BUILD_CONF --no-build -- -explicit only
 
-  # Two clients against the proxy in front of a real PHD2 (its simulator camera and mount, on a
-  # virtual screen): greeting, queries, calibrating and guiding, one shared dither, a shared stop, and
-  # a PHD2 that is closed and started again. The proxy is a native program, as the released ones are:
-  # what the compiler left out by mistake is missed only when that runs.
-  # See tests/e2e/run.sh. About 5 minutes, most of it the simulator calibrating.
+  # The proxy in front of a real PHD2 (its simulator camera and mount, on a virtual screen). Two plain
+  # clients: greeting, queries, calibrating and guiding, one shared dither, a shared stop, and a PHD2
+  # that is closed and started again. And a night of two N.I.N.A.s, with N.I.N.A.'s own PHD2 client,
+  # once as it is in the release and once as in the nightlies. The proxy is a native program, as the
+  # released ones are: what the compiler left out by mistake is missed only when that runs.
+  # See tests/e2e/run.sh.
   e2e:
     runs-on: ubuntu-latest
     # PHD2's package needs libindi1, and the INDI package source only builds it for Ubuntu 26.04
@@ -67,8 +80,10 @@ jobs:
         dotnet-version: 10.0.x
     - name: Publish (native AOT)
       run: dotnet publish src/OpenPHD2MultiScope -c $BUILD_CONF -r linux-x64 -o publish
+    - name: Build N.I.N.A.'s PHD2 client
+      run: bash tests/e2e/nina/build.sh nina
     - name: End-to-end checks
-      run: bash tests/e2e/run.sh publish/openphd2-multiscope e2e-logs
+      run: bash tests/e2e/run.sh publish/openphd2-multiscope nina e2e-logs
     - name: Upload logs (PHD2's, the proxy's, a screenshot)
       if: always()
       uses: actions/upload-artifact@v7
