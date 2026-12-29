@@ -84,7 +84,7 @@ jobs:
       run: bash tests/e2e/nina/build.sh nina
     - name: End-to-end checks
       run: bash tests/e2e/run.sh publish/openphd2-multiscope nina e2e-logs
-    - name: Upload logs (PHD2's, the proxy's, a screenshot)
+    - name: Upload logs (PHD2's, the proxy's, a picture of each screen)
       if: always()
       uses: actions/upload-artifact@v7
       with:
