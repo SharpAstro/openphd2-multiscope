@@ -65,7 +65,8 @@ By the process at the other end of a connection, since N.I.N.A. up to 3.2 opens 
 request. It can see that only on the computer it runs on itself, and not on macOS. Elsewhere it takes each
 connection for a program of its own, and still knows a N.I.N.A. up to 3.2 by the connection that it only listens
 on. Only two of those on one other computer look the same: the proxy then waits for ever rather than dither into
-an exposure, and says so in its log. Run it on that computer.
+an exposure, and says so in its log. Run it on that computer. Programs behind one tunnel, such as that of ssh, are
+one program to it.
 
 ### N.I.N.A.
 
