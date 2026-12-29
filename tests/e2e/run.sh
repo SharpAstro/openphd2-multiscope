@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Runs the end-to-end checks on Linux, side by side on one virtual screen: e2e.py, and nina.py with each version of
-# N.I.N.A.'s client. Each has a PHD2 (simulator profile) and a proxy in front of it of its own.
+# Runs the end-to-end checks on Linux, side by side: e2e.py, and nina.py with each version of N.I.N.A.'s client. Each has
+# a virtual screen, a PHD2 on it (simulator profile) and a proxy in front of that of its own.
 # Needs phd2, Xvfb, python3 and dotnet installed.
 #
 #   tests/e2e/run.sh <path to the openphd2-multiscope executable> <folder that nina/build.sh made> [logs dir]
 #
 # e2e.py closes its PHD2 in the end, which is started again here.
 #
-# Leaves a folder for each in the logs dir, with its own output, PHD2's logs and the proxy's output, and a screenshot of the
-# virtual screen, so a dialog PHD2 stopped on can be seen.
+# Leaves a folder for each in the logs dir, with its own output, PHD2's logs, the proxy's output, and a picture of the
+# screen as it was at the end, so a dialog PHD2 stopped on can be seen.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -17,11 +17,10 @@ nina="$(realpath "$2")"
 mkdir -p "${3:-e2e-logs}"
 logs="$(realpath "${3:-e2e-logs}")"
 
-lanes=() xvfb_pid= bin="$(mktemp -d)"
+lanes=() bin="$(mktemp -d)"
 cleanup() {
   status=$?
-  if command -v import >/dev/null; then import -display :99 -window root "$logs/screen.png" 2>/dev/null || true; fi
-  for pid in ${lanes[@]+"${lanes[@]}"} $xvfb_pid; do kill "$pid" 2>/dev/null || true; done
+  for pid in ${lanes[@]+"${lanes[@]}"}; do kill "$pid" 2>/dev/null || true; done
   rm -rf "$bin"
   exit "$status"
 }
@@ -45,18 +44,25 @@ phd2_libs="$(dirname "$(dirname "$installed")")/lib/phd2"
 lane() ( # name instance script arguments...
   name=$1 instance=$2
   shift 2
-  phd2_port=$((4399 + instance)) proxy_port=$((4409 + instance))
+  phd2_port=$((4399 + instance)) proxy_port=$((4409 + instance)) display=":$((98 + instance))"
   log="$logs/$name"
   mkdir -p "$log/home" # PHD2 has its settings and its logs there
   cp "$here/phd2-simulator.cfg" "$log/home/.PHDGuidingV2$([ "$instance" = 1 ] || echo "-instance$instance")"
 
-  phd2_pid= proxy_pid= checks_pid=
-  trap 'kill $checks_pid $proxy_pid $phd2_pid 2>/dev/null || true' EXIT
+  xvfb_pid= phd2_pid= proxy_pid= checks_pid=
+  finish() {
+    if command -v import >/dev/null; then import -display "$display" -window root "$log/screen.png" 2>/dev/null || true; fi
+    kill $checks_pid $proxy_pid $phd2_pid $xvfb_pid 2>/dev/null || true
+  }
+  trap finish EXIT
   start_phd2() {
-    HOME="$log/home" LD_LIBRARY_PATH="$phd2_libs" "$bin/phd2" -i "$instance" >>"$log/phd2.out" 2>&1 &
+    HOME="$log/home" DISPLAY="$display" LD_LIBRARY_PATH="$phd2_libs" "$bin/phd2" -i "$instance" >>"$log/phd2.out" 2>&1 &
     phd2_pid=$!
   }
 
+  Xvfb "$display" -screen 0 1280x1024x24 >"$log/xvfb.out" 2>&1 &
+  xvfb_pid=$!
+  sleep 2
   start_phd2
   wait_port "$phd2_port" 60
   "$proxy_exe" --phd2-instance "$instance" --port "$proxy_port" >"$log/proxy.out" 2>&1 &
@@ -74,11 +80,6 @@ lane() ( # name instance script arguments...
   checks_pid=
   exit "$status"
 )
-
-export DISPLAY=:99
-Xvfb :99 -screen 0 1600x1200x24 >"$logs/xvfb.out" 2>&1 &
-xvfb_pid=$!
-sleep 2
 
 names=(e2e nina-3.2 nina-3.3)
 lane e2e 1 "$here/e2e.py" --close-phd2 & lanes+=($!)
