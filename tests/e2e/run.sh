@@ -1,29 +1,28 @@
 #!/usr/bin/env bash
-# Runs the end-to-end checks on Linux: PHD2 (simulator profile) on a virtual screen, the proxy in
-# front of it, and e2e.py's two clients against the proxy. Needs phd2, Xvfb and python3 installed.
+# Runs the end-to-end checks on Linux, side by side on one virtual screen: e2e.py, and nina.py with each version of
+# N.I.N.A.'s client. Each has a PHD2 (simulator profile) and a proxy in front of it of its own.
+# Needs phd2, Xvfb, python3 and dotnet installed.
 #
-#   tests/e2e/run.sh <path to the openphd2-multiscope executable> [logs dir]
+#   tests/e2e/run.sh <path to the openphd2-multiscope executable> <folder that nina/build.sh made> [logs dir]
 #
-# The last checks close PHD2, which is started again here.
+# e2e.py closes its PHD2 in the end, which is started again here.
 #
-# Leaves PHD2's logs, the proxy's output and a screenshot of the virtual screen in the logs dir, so a
-# dialog PHD2 stopped on can be seen.
+# Leaves a folder for each in the logs dir, with its own output, PHD2's logs and the proxy's output, and a screenshot of the
+# virtual screen, so a dialog PHD2 stopped on can be seen.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-proxy_exe="$1"
-logs="${2:-$PWD/e2e-logs}"
-mkdir -p "$logs"
+proxy_exe="$(realpath "$1")"
+nina="$(realpath "$2")"
+mkdir -p "${3:-e2e-logs}"
+logs="$(realpath "${3:-e2e-logs}")"
 
-xvfb_pid= phd2_pid= proxy_pid= e2e_pid=
+lanes=() xvfb_pid= bin="$(mktemp -d)"
 cleanup() {
   status=$?
   if command -v import >/dev/null; then import -display :99 -window root "$logs/screen.png" 2>/dev/null || true; fi
-  [ -n "$e2e_pid" ] && kill "$e2e_pid" 2>/dev/null || true
-  [ -n "$proxy_pid" ] && kill "$proxy_pid" 2>/dev/null || true
-  [ -n "$phd2_pid" ] && kill "$phd2_pid" 2>/dev/null || true
-  [ -n "$xvfb_pid" ] && kill "$xvfb_pid" 2>/dev/null || true
-  cp -r "$HOME/PHD2" "$logs/phd2-logs" 2>/dev/null || true
+  for pid in ${lanes[@]+"${lanes[@]}"} $xvfb_pid; do kill "$pid" 2>/dev/null || true; done
+  rm -rf "$bin"
   exit "$status"
 }
 trap cleanup EXIT
@@ -37,31 +36,59 @@ wait_port() { # port seconds
   return 1
 }
 
-cp "$here/phd2-simulator.cfg" "$HOME/.PHDGuidingV2"
+# N.I.N.A. looks for a program named phd2 before it connects to one on the same computer. The one that is installed is a
+# script, which sets this path and runs phd2.bin.
+installed="$(command -v phd2)"
+ln -s "$installed.bin" "$bin/phd2"
+phd2_libs="$(dirname "$(dirname "$installed")")/lib/phd2"
+
+lane() ( # name instance script arguments...
+  name=$1 instance=$2
+  shift 2
+  phd2_port=$((4399 + instance)) proxy_port=$((4409 + instance))
+  log="$logs/$name"
+  mkdir -p "$log/home" # PHD2 has its settings and its logs there
+  cp "$here/phd2-simulator.cfg" "$log/home/.PHDGuidingV2$([ "$instance" = 1 ] || echo "-instance$instance")"
+
+  phd2_pid= proxy_pid= checks_pid=
+  trap 'kill $checks_pid $proxy_pid $phd2_pid 2>/dev/null || true' EXIT
+  start_phd2() {
+    HOME="$log/home" LD_LIBRARY_PATH="$phd2_libs" "$bin/phd2" -i "$instance" >>"$log/phd2.out" 2>&1 &
+    phd2_pid=$!
+  }
+
+  start_phd2
+  wait_port "$phd2_port" 60
+  "$proxy_exe" --phd2-instance "$instance" --port "$proxy_port" >"$log/proxy.out" 2>&1 &
+  proxy_pid=$!
+  timeout 600 python3 "$@" "$proxy_port" "$phd2_port" >"$log/checks.out" 2>&1 &
+  checks_pid=$!
+
+  # Whichever ends first. When that is PHD2, e2e.py has closed it and waits for it to be back.
+  ended=
+  wait -n -p ended "$phd2_pid" "$checks_pid" && status=0 || status=$?
+  if [ "$ended" = "$phd2_pid" ]; then
+    start_phd2
+    wait "$checks_pid" && status=0 || status=$?
+  fi
+  checks_pid=
+  exit "$status"
+)
 
 export DISPLAY=:99
 Xvfb :99 -screen 0 1600x1200x24 >"$logs/xvfb.out" 2>&1 &
 xvfb_pid=$!
 sleep 2
 
-phd2 >"$logs/phd2.out" 2>&1 &
-phd2_pid=$!
-wait_port 4400 60
+names=(e2e nina-3.2 nina-3.3)
+lane e2e 1 "$here/e2e.py" --close-phd2 & lanes+=($!)
+lane nina-3.2 2 "$here/nina.py" "$nina/3.2/nina-client.dll" & lanes+=($!)
+lane nina-3.3 3 "$here/nina.py" "$nina/3.3/nina-client.dll" --calibrate & lanes+=($!)
 
-"$proxy_exe" --port 4410 >"$logs/proxy.out" 2>&1 &
-proxy_pid=$!
-wait_port 4410 30
-
-python3 "$here/e2e.py" 4410 --close-phd2 &
-e2e_pid=$!
-
-# Whichever ends first. When that is PHD2, e2e.py has closed it and waits for it to be back.
-ended=
-wait -n -p ended "$phd2_pid" "$e2e_pid" && status=0 || status=$?
-if [ "$ended" = "$e2e_pid" ]; then
-  e2e_pid=
-  exit "$status"
-fi
-phd2 >"$logs/phd2-again.out" 2>&1 &
-phd2_pid=$!
-wait "$e2e_pid"
+failed=0
+for i in "${!names[@]}"; do
+  wait "${lanes[$i]}" && result="passed" || { result="FAILED"; failed=1; }
+  printf '\n===== %s: %s\n' "${names[$i]}" "$result"
+  cat "$logs/${names[$i]}/checks.out" 2>/dev/null || true
+done
+exit "$failed"
