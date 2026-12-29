@@ -669,7 +669,12 @@ internal sealed class ProxyServer
     private static IEnumerable<int> WaitedFor(ISharedCommand command, IEnumerable<ImagingProgram> programs)
         => programs.Where(program => !program.IsDone || command.HasAsked(program.Id)).Select(program => program.Id);
 
-    /// <summary>The programs besides the one that asks. The connection it asks over can be one it has only for that, and is no other program then.</summary>
+    /// <summary>
+    /// The programs besides the one that asks. The connection it asks over can be one it has only for that, and is no other
+    /// program then. A second one of that kind, open at the same moment, does count: it looks like a program that has just
+    /// begun, and to wait for one too many ruins no exposure. What was asked for then happens as soon as that one closes, only
+    /// that PHD2 refused it is not told any more.
+    /// </summary>
     private IEnumerable<ImagingProgram> OthersThan(ImagingProgram program, ClientConnection client)
         => ConnectedPrograms.Where(other => other != program && other != client.Program);
 
