@@ -236,6 +236,30 @@ public sealed class SharedGuidingTests : ProxyTest
         await Guider.DidNotReceiveWithAnyArgs().DisconnectEquipmentAsync(Arg.Any<CancellationToken>());
     }
 
+    /// <summary>One that is done where PHD2 stands still, or loops, is not waited for either, and there may be nobody else to ask again.</summary>
+    [Theory]
+    [InlineData("Stopped")]
+    [InlineData("Looping")]
+    public async Task WhatWaitedOnlyForAProgramThatIsDoneHappens(string state)
+    {
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Guider.DisconnectEquipmentAsync(Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            disconnected.SetResult();
+            return ValueTask.CompletedTask;
+        });
+        Phd2.AppState = "Stopped";
+        var one = Connect();
+        var other = Connect();
+        await AskAsync(one, DisconnectEquipment);
+        disconnected.Task.IsCompleted.ShouldBeFalse();
+
+        Phd2.AppState = state;
+        await AskAsync(other, Stop);
+
+        await disconnected.Task.WaitAsync(TestContext.Current.CancellationToken);
+    }
+
     [Fact]
     public async Task AProgramThatStopsAndDisconnectsAsksForBoth()
     {
@@ -302,14 +326,19 @@ public sealed class SharedGuidingTests : ProxyTest
         await DitheredAsync(0);
     }
 
-    /// <summary>N.I.N.A. has PHD2 loop after a meridian flip, to select a star, when both programs have stopped the guiding.</summary>
+    /// <summary>
+    /// N.I.N.A. has PHD2 loop after a meridian flip, to select a star, when both programs have stopped the guiding. The second
+    /// one can find a star selected by the first.
+    /// </summary>
     [Theory]
-    [InlineData("Stopped", 1)]
-    [InlineData("Looping", 1)]
-    [InlineData("Selected", 0)] // by a start that is under way
-    [InlineData("Guiding", 0)]
-    public async Task LoopingWaitsForNobodyWherePhd2StandsStill(string state, int loops)
+    [InlineData("Stopped", "LoopingExposuresStopped", 1)]
+    [InlineData("Looping", "LoopingExposures", 1)]
+    [InlineData("Selected", "StarSelected", 1)]
+    [InlineData("Selected", "SettleBegin", 0)] // a start is under way
+    [InlineData("Guiding", "GuideStep", 0)]
+    public async Task LoopingWaitsForNobodyWherePhd2GuidesForNobody(string state, string said, int loops)
     {
+        Phd2Says(said);
         Phd2.AppState = state;
         Guider.LoopAsync(Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>()).Returns(true);
         var client = Connect();

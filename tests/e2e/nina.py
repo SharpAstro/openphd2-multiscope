@@ -135,7 +135,7 @@ def main():
         check("both saw the guide steps", min(steps) > 10, steps)
 
         answers = both("stop", 60)
-        check("both stop at the same time", "True" in (answers[0][0], answers[1][0]) and phd2.wait_state("Stopped", 5), answers)
+        check("both stop at the same time", answers == (good, good) and phd2.wait_state("Stopped", 5), answers)
     finally:
         a.end()
         b.end()

@@ -109,6 +109,17 @@ public sealed class ProgramTests : ProxyTest
     }
 
     [Fact]
+    public async Task AProgramAloneOnAnotherComputerGetsItsCalibration()
+    {
+        Phd2.AppState = "Paused";
+        const string parameters = """{"settle":{"pixels":1.5,"time":10,"timeout":60},"recalibrate":true}""";
+
+        await ConnectAsMany(process: null).AskAsync($$"""{"method":"guide","params":{{parameters}},"id":5}""");
+
+        Phd2.Asked.ShouldBe([$"guide {parameters}"]);
+    }
+
+    [Fact]
     public async Task ProgramsWithOneConnectionEachOnAnotherComputerAreTwo()
     {
         var one = await OpenRemoteAsync();
