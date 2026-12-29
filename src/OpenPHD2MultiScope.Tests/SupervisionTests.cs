@@ -39,7 +39,7 @@ public sealed class SupervisionTests
             return new ValueTask(Task.Delay(Timeout.Infinite, stop.Token));
         });
         var options = new ProxyOptions("localhost", 1, IPAddress.Loopback, 0, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
-        var server = new ProxyServer(guider, options, NullLogger.Instance, TimeProvider.System);
+        var server = new ProxyServer(guider, new FakePhd2(), options, NullLogger.Instance, TimeProvider.System);
 
         var supervision = server.SuperviseGuiderAsync(stop.Token);
         await connectedAgain.Task.WaitAsync(stop.Token);
@@ -47,5 +47,8 @@ public sealed class SupervisionTests
         await Should.ThrowAsync<OperationCanceledException>(supervision);
 
         calls.ShouldBe(["connect", "disconnect", "connect"]);
+
+        // PHD2 can be guiding already, and the driver tells the errors of a step only once it knows the scale.
+        await guider.Received(1).PixelScaleAsync(Arg.Any<CancellationToken>());
     }
 }

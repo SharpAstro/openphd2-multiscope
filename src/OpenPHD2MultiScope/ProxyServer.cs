@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -15,6 +16,9 @@ namespace TianWen.OpenPHD2MultiScope;
 /// <item>Commands that would disturb the other programs' exposures (dither, stop, pause, loop,
 /// disconnect) go through a <see cref="SharedCommandBarrier{TArgs}"/>: they act once every
 /// connected program asked. Commands that do not (guide, unpause, every query) act at once.</item>
+/// <item>It is the program that asks, not the connection, of which it can have several (<see cref="Register"/>). Its newest
+/// request replaces the one before, and after one to stop, nothing waits for it (<see cref="ImagingProgram.IsDone"/>).</item>
+/// <item>Queries, and what the driver has no method for, go to PHD2 as they are (<see cref="IPhd2"/>).</item>
 /// <item>Guider events go through one queue, so every client sees them in PHD2's order.</item>
 /// <item>If PHD2 goes away, every client is closed and the proxy reconnects.</item>
 /// </list>
@@ -26,10 +30,14 @@ internal sealed class ProxyServer
     private static readonly TimeSpan GuiderPollInterval = TimeSpan.FromSeconds(1);
 
     private readonly IGuider _guider;
+    private readonly IPhd2 _phd2;
     private readonly ProxyOptions _options;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly Func<IPEndPoint, IPEndPoint, int?> _findProcess;
     private readonly ConcurrentDictionary<int, ClientConnection> _clients = new();
+    private readonly Lock _registration = new();
+    private readonly SemaphoreSlim _phd2Turn = new(1, 1);
     private readonly Channel<GuiderNotification> _notifications = Channel.CreateUnbounded<GuiderNotification>(new UnboundedChannelOptions { SingleReader = true });
     private readonly SharedCommand<DitherArgs> _dither;
     private readonly SharedCommand<bool> _stopCapture;
@@ -42,18 +50,26 @@ internal sealed class ProxyServer
     private double _pixelScale = double.NaN;
     private int _guideFrame;
     private int _ready;
+    private int _warnedOfListeners;
+    /// <summary>PHD2 took a start or a dither, and has not said yet how that ended.</summary>
+    private volatile bool _underWay;
     private CancellationToken _stopping;
 
-    public ProxyServer(IGuider guider, ProxyOptions options, ILogger logger, TimeProvider timeProvider)
+    public ProxyServer(IGuider guider, IPhd2 phd2, ProxyOptions options, ILogger logger, TimeProvider timeProvider, Func<IPEndPoint, IPEndPoint, int?>? findProcess = null)
     {
         _guider = guider;
+        _phd2 = phd2;
         _options = options;
         _logger = logger;
         _timeProvider = timeProvider;
+        _findProcess = findProcess ?? ClientProcess.Find;
 
-        _dither = new("dither", options.SharedCommandTimeout,
-            (args, ct) => _guider.DitherAsync(args.Amount, args.Settle.Pixels, args.Settle.Time, args.Settle.Timeout, args.RaOnly, ct));
-        _stopCapture = new("stop_capture", options.SharedCommandTimeout, (_, ct) => _guider.StopCaptureAsync(StopCaptureTimeout, ct));
+        _dither = new("dither", options.SharedCommandTimeout, async (args, ct) =>
+        {
+            await _guider.DitherAsync(args.Amount, args.Settle.Pixels, args.Settle.Time, args.Settle.Timeout, args.RaOnly, ct).ConfigureAwait(false);
+            _underWay = true;
+        });
+        _stopCapture = new("stop_capture", options.SharedCommandTimeout, (_, ct) => _guider.StopCaptureAsync(StopCaptureTimeout, ct)) { SaysDone = true };
         _loop = new("loop", options.SharedCommandTimeout, async (_, ct) =>
         {
             if (!await _guider.LoopAsync(LoopTimeout, ct).ConfigureAwait(false))
@@ -62,14 +78,31 @@ internal sealed class ProxyServer
             }
         });
         _pause = new("set_paused", options.SharedCommandTimeout, (_, ct) => _guider.PauseAsync(ct));
-        _disconnectEquipment = new("set_connected", options.SharedCommandTimeout, (_, ct) => _guider.DisconnectEquipmentAsync(ct));
+        _disconnectEquipment = new("set_connected", options.SharedCommandTimeout, (_, ct) => _guider.DisconnectEquipmentAsync(ct)) { SaysDone = true };
         _sharedCommands = [_dither, _stopCapture, _loop, _pause, _disconnectEquipment];
 
-        _guider.GuiderStateChangedEvent += (_, e) => _notifications.Writer.TryWrite(e.Event is "Settling" or "SettleDone"
-            // Asked for right here, not where the queue is read: a client that takes its writes slowly holds that up for
-            // seconds, and the driver knows only the newest settle, and hands out the end of one once.
-            ? new GuiderNotification.Settle(_guider.GetSettleProgressAsync(_stopping).AsTask())
-            : new GuiderNotification.StateChanged(e.Event, e.AppState));
+        _guider.GuiderStateChangedEvent += (_, e) =>
+        {
+            switch (e.Event)
+            {
+                case "SettleBegin":
+                    _underWay = true;
+                    break;
+
+                case "SettleDone" or "CalibrationFailed":
+                    _underWay = false;
+                    break;
+
+                case "GuidingStopped" or "LoopingExposuresStopped":
+                    NoteTheEnd(ofCapturing: e.Event is "LoopingExposuresStopped");
+                    break;
+            }
+            _notifications.Writer.TryWrite(e.Event is "Settling" or "SettleDone"
+                // Asked for right here, not where the queue is read: a client that takes its writes slowly holds that up for
+                // seconds, and the driver knows only the newest settle, and hands out the end of one once.
+                ? new GuiderNotification.Settle(_guider.GetSettleProgressAsync(_stopping).AsTask())
+                : new GuiderNotification.StateChanged(e.Event, e.AppState));
+        };
         _guider.GuideCorrectionEvent += (_, e) =>
         {
             if (e.RaError is { } ra && e.DecError is { } dec)
@@ -80,7 +113,7 @@ internal sealed class ProxyServer
         _guider.GuidingErrorEvent += (_, e) => _logger.LogError(e.Exception, "PHD2 reported an error: {ErrorMessage}", e.Message);
     }
 
-    internal IReadOnlyCollection<int> ConnectedClientIds => [.. _clients.Keys];
+    internal IReadOnlyCollection<ImagingProgram> ConnectedPrograms => [.. _clients.Values.Select(client => client.Program).Distinct()];
 
     internal ChannelReader<GuiderNotification> Notifications => _notifications.Reader;
 
@@ -123,8 +156,9 @@ internal sealed class ProxyServer
             try
             {
                 await _guider.ConnectAsync(cancellationToken).ConfigureAwait(false);
-                Volatile.Write(ref _pixelScale, double.NaN);
+                _underWay = false;
                 await WaitForGreetingAsync(cancellationToken).ConfigureAwait(false);
+                await ReadPixelScaleAsync(cancellationToken).ConfigureAwait(false);
                 Volatile.Write(ref _ready, 1);
                 _logger.LogInformation("Connected to {GuiderInfo}, state {AppState}", _guider.DriverInfo, Volatile.Read(ref _appState));
             }
@@ -181,14 +215,30 @@ internal sealed class ProxyServer
         }
     }
 
+    /// <summary>
+    /// The driver tells the errors of a guide step only once it has read PHD2's pixel scale. It does that by itself where it is
+    /// the one to start the guiding, but the programs start it (<see cref="GuideAsync"/>), or somebody at PHD2's window.
+    /// </summary>
+    private async Task ReadPixelScaleAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            Volatile.Write(ref _pixelScale, await _guider.PixelScaleAsync(cancellationToken).ConfigureAwait(false));
+        }
+        catch (GuiderException ex)
+        {
+            _logger.LogWarning("Cannot read PHD2's pixel scale ({Reason}): the programs get no guide steps", ex.Message);
+        }
+    }
+
     private async Task AcceptClientsAsync(TcpListener listener, CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            TcpClient tcpClient;
+            Socket socket;
             try
             {
-                tcpClient = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                socket = await listener.AcceptSocketAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (SocketException ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -196,8 +246,8 @@ internal sealed class ProxyServer
                 continue;
             }
 
-            tcpClient.NoDelay = true;
-            var client = new ClientConnection(Interlocked.Increment(ref _nextClientId), tcpClient, _options.ClientWriteTimeout, _logger);
+            socket.NoDelay = true;
+            var client = new ClientConnection(Interlocked.Increment(ref _nextClientId), socket, _options.ClientWriteTimeout, _logger);
 
             if (Volatile.Read(ref _ready) == 0 || !_guider.Connected)
             {
@@ -254,24 +304,72 @@ internal sealed class ProxyServer
         }
         finally
         {
-            _clients.TryRemove(client.Id, out _);
             await client.DisposeAsync().ConfigureAwait(false);
-            _logger.LogInformation("Client {Client} disconnected ({ClientCount} connected)", client, _clients.Count);
-
-            // A round may have been waiting only for this client.
-            if (!cancellationToken.IsCancellationRequested)
-            {
-                ReevaluateSharedCommands();
-            }
+            Unregister(client);
         }
     }
 
-    /// <summary>Makes a client one of those a shared command waits for, and one that receives broadcasts.</summary>
+    /// <summary>
+    /// Makes a client one that receives broadcasts, and its program one of those a shared command waits for. All connections of
+    /// a process are one program: N.I.N.A. up to 3.2 keeps one only to listen, and opens another for every request.
+    /// </summary>
     internal void Register(ClientConnection client)
     {
-        _clients[client.Id] = client;
-        _logger.LogInformation("Client {Client} connected ({ClientCount} connected)", client, _clients.Count);
+        var processId = client is { RemoteEndPoint: { } remote, LocalEndPoint: { } local } ? _findProcess(remote, local) : null;
+        lock (_registration)
+        {
+            if (processId is { } id)
+            {
+                client.Program = ConnectedPrograms.FirstOrDefault(program => program.Process?.Id == id)
+                    ?? new ImagingProgram(client.Id, new ClientProcess(id, ClientProcess.NameOf(id)));
+            }
+            _clients[client.Id] = client;
+        }
+        LogComingOrGoing(client, "connected");
     }
+
+    internal void Unregister(ClientConnection client)
+    {
+        _clients.TryRemove(client.Id, out _);
+        LogComingOrGoing(client, "disconnected");
+
+        // A round may have been waiting only for this program.
+        if (!_stopping.IsCancellationRequested)
+        {
+            ReevaluateSharedCommands();
+        }
+    }
+
+    /// <summary>Tells of a program's first and last connection. Those between are too many: N.I.N.A. can open one every second.</summary>
+    private void LogComingOrGoing(ClientConnection client, string what)
+    {
+        var hasOthers = _clients.Values.Any(other => other != client
+            && (client.Program.Process is null ? IsFromSameComputer(other, client) : other.Program == client.Program));
+        _logger.Log(hasOthers ? LogLevel.Debug : LogLevel.Information, "{Program} {What} ({ProgramCount} connected)", client, what, ConnectedPrograms.Count);
+    }
+
+    /// <summary>
+    /// The program that asks. On another computer its process cannot be told. But one that opens a connection for every request
+    /// also has one that it only listens on. So a connection from there belongs to that one, where its very first request is one
+    /// for which it matters who asks. A program with a single connection has asked for something else before.
+    /// </summary>
+    private ImagingProgram ProgramOf(ClientConnection client)
+    {
+        if (client is { Program.Process: not null } or { Requests: > 1 })
+        {
+            return client.Program;
+        }
+
+        var listeners = _clients.Values.Where(other => other is { Program.Process: null, Requests: 0 } && IsFromSameComputer(other, client)).OrderBy(other => other.Id).ToArray();
+        if (listeners.Length > 1 && Interlocked.Exchange(ref _warnedOfListeners, 1) == 0)
+        {
+            _logger.LogWarning("{Count} programs on the computer of {Client} open a connection for every request, and cannot be told apart from here, "
+                + "so what waits for all programs waits for ever. Run openphd2-multiscope on that computer", listeners.Length, client);
+        }
+        return listeners is [var listener, ..] ? listener.Program : client.Program;
+    }
+
+    private static bool IsFromSameComputer(ClientConnection a, ClientConnection b) => a.RemoteEndPoint is { Address: var address } && address.Equals(b.RemoteEndPoint?.Address);
 
     /// <summary>Handles one request line and returns the reply line, or <see langword="null"/> for a notification.</summary>
     internal async Task<byte[]?> HandleLineAsync(ClientConnection client, string line, CancellationToken cancellationToken)
@@ -282,6 +380,7 @@ internal sealed class ProxyServer
             return RpcResponse.Error(idForError, parseError ?? RpcError.InvalidRequest);
         }
 
+        client.CountRequest();
         using (request)
         {
             byte[] reply;
@@ -308,16 +407,6 @@ internal sealed class ProxyServer
         var id = request.Id;
         switch (request.Method)
         {
-            case "get_app_state":
-                {
-                    var (appState, _) = await _guider.GetStatusAsync(ct).ConfigureAwait(false);
-                    var state = appState is { Length: > 0 } and not "Unknown" ? appState : Volatile.Read(ref _appState);
-                    return RpcResponse.Result(id, w => w.WriteStringValue(state));
-                }
-
-            case "get_connected":
-                return RpcResponse.Result(id, w => w.WriteBooleanValue(_guider.Connected));
-
             case "set_connected":
                 if (!request.TryGetParam("connected", 0, out var connectedParam) || connectedParam.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                 {
@@ -325,74 +414,26 @@ internal sealed class ProxyServer
                 }
                 if (connectedParam.GetBoolean())
                 {
-                    await _guider.ConnectEquipmentAsync(ct).ConfigureAwait(false);
+                    GoesOn(ProgramOf(client));
+                    await InTurnAsync(async () =>
+                    {
+                        await _guider.ConnectEquipmentAsync(ct).ConfigureAwait(false);
+                        return true;
+                    }, ct).ConfigureAwait(false);
                     return RpcResponse.Result(id, 0);
                 }
-                return await RequestSharedAsync(client, request, _disconnectEquipment, true, ct).ConfigureAwait(false);
-
-            case "get_pixel_scale":
                 {
-                    // NaN: PHD2 was not told the focal length or the pixel size. Its own answer is then null.
-                    var scale = await _guider.PixelScaleAsync(ct).ConfigureAwait(false);
-                    return RpcResponse.Result(id, w =>
+                    var standsStill = await AppStateAsync(ct).ConfigureAwait(false) is "Stopped";
+                    var reply = await RequestSharedAsync(client, request, _disconnectEquipment, true, ct).ConfigureAwait(false);
+                    if (standsStill)
                     {
-                        if (double.IsNaN(scale))
-                        {
-                            w.WriteNullValue();
-                        }
-                        else
-                        {
-                            w.WriteNumberValue(scale);
-                        }
-                    });
-                }
-
-            case "get_exposure":
-                {
-                    var exposure = await _guider.ExposureTimeAsync(ct).ConfigureAwait(false);
-                    return RpcResponse.Result(id, w => w.WriteNumberValue((int)Math.Round(exposure.TotalMilliseconds)));
-                }
-
-            case "get_camera_frame_size":
-                return await _guider.CameraFrameSizeAsync(ct).ConfigureAwait(false) is var (width, height)
-                    ? RpcResponse.Result(id, w => { w.WriteStartArray(); w.WriteNumberValue(width); w.WriteNumberValue(height); w.WriteEndArray(); })
-                    : RpcResponse.Error(id, RpcError.Failed("PHD2 did not report its camera frame size"));
-
-            case "get_profiles":
-                {
-                    var profiles = await _guider.GetEquipmentProfilesAsync(ct).ConfigureAwait(false);
-                    return RpcResponse.Result(id, w =>
-                    {
-                        w.WriteStartArray();
-                        for (var i = 0; i < profiles.Count; i++)
-                        {
-                            WriteProfile(w, i + 1, profiles[i]);
-                        }
-                        w.WriteEndArray();
-                    });
-                }
-
-            case "get_profile":
-                {
-                    var profiles = await _guider.GetEquipmentProfilesAsync(ct).ConfigureAwait(false);
-                    var active = await _guider.GetActiveProfileNameAsync(ct).ConfigureAwait(false);
-                    var index = active is null ? -1 : profiles.ToList().IndexOf(active);
-                    return active is null
-                        ? RpcResponse.Error(id, RpcError.Failed("PHD2 has no active profile"))
-                        : RpcResponse.Result(id, w => WriteProfile(w, index + 1, active));
+                        ProgramOf(client).SeesTheEnd();
+                    }
+                    return reply;
                 }
 
             case "guide":
-                {
-                    if (!TryReadSettle(request, "settle", 0, out var settle, out var settleError))
-                    {
-                        return RpcResponse.Error(id, settleError);
-                    }
-                    // Guiding is shared, but starting it disturbs nobody: when PHD2 already guides,
-                    // it only settles again.
-                    await _guider.GuideAsync(settle.Pixels, settle.Time, settle.Timeout, ct).ConfigureAwait(false);
-                    return RpcResponse.Result(id, 0);
-                }
+                return await GuideAsync(client, request, ct).ConfigureAwait(false);
 
             case "dither":
                 {
@@ -409,10 +450,36 @@ internal sealed class ProxyServer
                 }
 
             case "loop":
+                // Where PHD2 stands still nobody is disturbed: after a meridian flip N.I.N.A. has it loop to select a new star.
+                if (await AppStateAsync(ct).ConfigureAwait(false) is "Stopped" or "Looping")
+                {
+                    GoesOn(ProgramOf(client));
+                    await _loop.RunAsync(true, ct).ConfigureAwait(false);
+                    return RpcResponse.Result(id, 0);
+                }
                 return await RequestSharedAsync(client, request, _loop, true, ct).ConfigureAwait(false);
 
             case "stop_capture":
-                return await RequestSharedAsync(client, request, _stopCapture, true, ct).ConfigureAwait(false);
+                switch (await AppStateAsync(ct).ConfigureAwait(false))
+                {
+                    case "Stopped":
+                        {
+                            var program = ProgramOf(client);
+                            program.AsksToStop();
+                            program.SeesTheEnd();
+                            return RpcResponse.Result(id, 0);
+                        }
+
+                    // It guides for nobody, and does not begin to. So it is after a calibration that failed, and until it is
+                    // stopped it takes no new start: N.I.N.A. stops it, and tries again.
+                    case "Looping" or "Selected" when !_underWay:
+                        ProgramOf(client).AsksToStop();
+                        await _stopCapture.RunAsync(true, ct).ConfigureAwait(false);
+                        return RpcResponse.Result(id, 0);
+
+                    default:
+                        return await RequestSharedAsync(client, request, _stopCapture, true, ct).ConfigureAwait(false);
+                }
 
             case "set_paused":
                 {
@@ -424,9 +491,31 @@ internal sealed class ProxyServer
                     {
                         return await RequestSharedAsync(client, request, _pause, true, ct).ConfigureAwait(false);
                     }
+                    GoesOn(ProgramOf(client));
                     await _guider.UnpauseAsync(ct).ConfigureAwait(false);
                     return RpcResponse.Result(id, 0);
                 }
+
+            case "get_app_state":
+                {
+                    var program = ProgramOf(client);
+                    // Read before PHD2 is asked: an answer from before the end is not to count as one from after it.
+                    var sawTheEnd = program.SawTheEnd;
+                    var answer = await AskPhd2Async(request.Method, request.Params, ct).ConfigureAwait(false);
+                    if (sawTheEnd && StateIn(answer) is not (null or "Stopped"))
+                    {
+                        // It sees PHD2 at work for others, and may go on with that. N.I.N.A. does, and asks for nothing then.
+                        GoesOn(program);
+                    }
+                    return RpcResponse.Of(id, answer);
+                }
+
+            // PHD2 itself refuses these two where they would disturb: the one while it calibrates or guides, the other while its
+            // equipment is connected.
+            case "find_star" or "set_profile":
+            // These change nothing.
+            case var query when query.StartsWith("get_", StringComparison.Ordinal):
+                return RpcResponse.Of(id, await AskPhd2Async(request.Method, request.Params, ct).ConfigureAwait(false));
 
             default:
                 _logger.LogWarning("Client {Client} called {Method}, which the proxy does not support", client, request.Method);
@@ -434,9 +523,152 @@ internal sealed class ProxyServer
         }
     }
 
+    /// <summary>
+    /// Has PHD2 guide, with all that the program asks for. That is done at once, since it disturbs nobody: when PHD2 already
+    /// guides, it only settles again.
+    /// </summary>
+    private async Task<byte[]> GuideAsync(ClientConnection client, RpcRequest request, CancellationToken ct)
+    {
+        var program = ProgramOf(client);
+        GoesOn(program);
+
+        var parameters = request.Params;
+        if (request.TryGetParam("recalibrate", 1, out var recalibrate) && recalibrate.ValueKind is JsonValueKind.True
+            && ConnectedPrograms.Any(other => other != program && !other.IsDone) && await AppStateAsync(ct).ConfigureAwait(false) is "Guiding" or "LostLock" or "Paused")
+        {
+            // A calibration moves the star about for minutes. N.I.N.A. asks for none either where PHD2 guides already.
+            _logger.LogInformation("{Program} wants a new calibration, but PHD2 already guides for others: it only settles", client);
+            parameters = Without(request, "recalibrate");
+        }
+
+        var answer = await AskPhd2Async(request.Method, parameters, ct).ConfigureAwait(false);
+        if (!answer.TryGetProperty("error", out var error))
+        {
+            _underWay = true;
+        }
+        else if (_underWay && error.TryGetProperty("message", out var message) && message.GetString()?.Contains("in progress", StringComparison.Ordinal) is true)
+        {
+            // Two programs that start together: PHD2 takes no second start until the first has settled. The events that tell how
+            // that one ends are the ones this program waits for, too. After a calibration that failed PHD2 says the same, until
+            // it is stopped, but then nothing is under way.
+            _logger.LogInformation("{Program} asked to guide, which PHD2 is starting already", client);
+            return RpcResponse.Result(request.Id, 0);
+        }
+        return RpcResponse.Of(request.Id, answer);
+    }
+
+    private static JsonElement Without(RpcRequest request, string left)
+    {
+        using var document = JsonDocument.Parse(RpcMessage.Write(writer =>
+        {
+            (string Name, int Position)[] parameters = [("settle", 0), ("recalibrate", 1), ("roi", 2)];
+            foreach (var (name, position) in parameters)
+            {
+                if (name != left && request.TryGetParam(name, position, out var value))
+                {
+                    writer.WritePropertyName(name);
+                    value.WriteTo(writer);
+                }
+            }
+        }));
+        return document.RootElement.Clone();
+    }
+
+    private async Task<string?> AppStateAsync(CancellationToken ct) => StateIn(await AskPhd2Async("get_app_state", null, ct).ConfigureAwait(false));
+
+    private static string? StateIn(JsonElement answer) => answer.TryGetProperty("result", out var state) && state.ValueKind is JsonValueKind.String ? state.GetString() : null;
+
+    private Task<JsonElement> AskPhd2Async(string method, JsonElement? parameters, CancellationToken ct) => InTurnAsync(async () =>
+    {
+        if (!_guider.Connected)
+        {
+            throw new GuiderException("PHD2 is not connected");
+        }
+
+        try
+        {
+            return await _phd2.AskAsync(method, parameters, ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // It hangs. The driver would find out only with a request of its own, so it is told: the supervision then closes
+            // every client, and lets them in again once PHD2 answers.
+            await _guider.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+    }, ct);
+
+    /// <summary>
+    /// PHD2 answers one request after another, so it is asked one after another. A query that would wait behind the connecting
+    /// of the equipment, which can take a minute, does not take PHD2 for one that hangs then.
+    /// </summary>
+    private async Task<T> InTurnAsync<T>(Func<Task<T>> ask, CancellationToken ct)
+    {
+        await _phd2Turn.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await ask().ConfigureAwait(false);
+        }
+        finally
+        {
+            _phd2Turn.Release();
+        }
+    }
+
+    /// <summary>The program uses the guiding. That replaces all it asked for before.</summary>
+    private void GoesOn(ImagingProgram program)
+    {
+        program.GoesOn();
+        foreach (var command in _sharedCommands)
+        {
+            command.Withdraw(program.Id);
+        }
+    }
+
+    /// <summary>
+    /// PHD2 has stopped guiding, or capturing altogether. What was asked for before that has happened with it, or cannot any
+    /// more. Kept, it would count in a round hours later, since a program does not always take it back.
+    /// </summary>
+    private void NoteTheEnd(bool ofCapturing)
+    {
+        _dither.Clear();
+        _loop.Clear();
+        _pause.Clear();
+        if (ofCapturing)
+        {
+            _stopCapture.Clear();
+            foreach (var program in ConnectedPrograms)
+            {
+                program.SeesTheEnd();
+            }
+        }
+    }
+
+    /// <summary>
+    /// The programs a command waits for: those that go on, and those that asked for it. One that is done first would otherwise
+    /// keep the others from dithering, and from stopping for a meridian flip, for the rest of the night.
+    /// </summary>
+    private IReadOnlyCollection<int> ProgramsFor(ISharedCommand command, ImagingProgram? asking = null)
+        => [.. ConnectedPrograms.Where(program => !program.IsDone || program == asking || command.HasAsked(program.Id)).Select(program => program.Id)];
+
     private async Task<byte[]> RequestSharedAsync<TArgs>(ClientConnection client, RpcRequest request, SharedCommand<TArgs> command, TArgs args, CancellationToken ct)
     {
-        var decision = command.Barrier.Request(client.Id, args, ConnectedClientIds, _timeProvider.GetUtcNow());
+        var program = ProgramOf(client);
+        // Its newest request replaces the one before. Only stopping and disconnecting go together.
+        foreach (var other in _sharedCommands.Where(other => other != command && !(other.SaysDone && command.SaysDone)))
+        {
+            other.Withdraw(program.Id);
+        }
+        if (command.SaysDone)
+        {
+            program.AsksToStop();
+        }
+        else
+        {
+            program.GoesOn();
+        }
+
+        var decision = command.Barrier.Request(program.Id, args, ProgramsFor(command, program), _timeProvider.GetUtcNow());
         switch (decision)
         {
             case { Outcome: BarrierOutcome.Fire, Args: { } fireArgs }:
@@ -446,26 +678,27 @@ internal sealed class ProxyServer
                 return RpcResponse.Result(request.Id, 0);
 
             case { Outcome: BarrierOutcome.Duplicate }:
-                _logger.LogInformation("Client {Client} asked for {Command} again; still waiting for {Waiting} of {Needed} clients",
+                _logger.LogInformation("{Program} asked for {Command} again; still waiting for {Waiting} of {Needed} programs",
                     client, command.Barrier.Command, decision.Needed - decision.Requested, decision.Needed);
                 return RpcResponse.Result(request.Id, 0);
 
             default:
                 // Acknowledge at once, as PHD2 does: the client then waits for the events (SettleDone
                 // after a dither) that arrive when the round fires.
-                _logger.LogInformation("Client {Client} asked for {Command}: {Requested} of {Needed} clients have asked",
+                _logger.LogInformation("{Program} asked for {Command}: {Requested} of {Needed} programs have asked",
                     client, command.Barrier.Command, decision.Requested, decision.Needed);
+                // One that is done is one less to wait for.
+                ReevaluateSharedCommands();
                 return RpcResponse.Result(request.Id, 0);
         }
     }
 
     private void ReevaluateSharedCommands()
     {
-        var connected = ConnectedClientIds;
         var now = _timeProvider.GetUtcNow();
         foreach (var command in _sharedCommands)
         {
-            command.Reevaluate(connected, now, this);
+            command.Reevaluate(ProgramsFor(command), now, this);
         }
     }
 
@@ -487,12 +720,12 @@ internal sealed class ProxyServer
     {
         if (decision.TimedOut)
         {
-            _logger.LogWarning("{Command}: only {Requested} of {Needed} clients asked within {Timeout}; acting anyway",
+            _logger.LogWarning("{Command}: only {Requested} of {Needed} programs asked within {Timeout}; acting anyway",
                 command, decision.Requested, decision.Needed, _options.SharedCommandTimeout);
         }
         else
         {
-            _logger.LogInformation("{Command}: all {Requested} clients asked; acting now", command, decision.Requested);
+            _logger.LogInformation("{Command}: {Requested} of {Needed} programs have asked; acting now", command, decision.Requested, decision.Needed);
         }
     }
 
@@ -568,6 +801,10 @@ internal sealed class ProxyServer
                 {
                     // The guide camera or focal length may have changed; read the scale again on the next step.
                     Volatile.Write(ref _pixelScale, double.NaN);
+                }
+                else if (name is "StartGuiding")
+                {
+                    await ReadPixelScaleAsync(cancellationToken).ConfigureAwait(false);
                 }
 
                 switch (name)
@@ -659,14 +896,6 @@ internal sealed class ProxyServer
         return true;
     }
 
-    private static void WriteProfile(Utf8JsonWriter writer, int id, string name)
-    {
-        writer.WriteStartObject();
-        writer.WriteNumber("id", id);
-        writer.WriteString("name", name);
-        writer.WriteEndObject();
-    }
-
     private static string Truncate(string line) => line.Length <= 200 ? line : string.Concat(line.AsSpan(0, 200), "...");
 
     private static async Task IgnoreCancellation(Task task)
@@ -682,18 +911,35 @@ internal sealed class ProxyServer
 
     private interface ISharedCommand
     {
-        void Reevaluate(IReadOnlyCollection<int> connected, DateTimeOffset now, ProxyServer server);
+        /// <summary>A program that asks for it is done with the guiding.</summary>
+        bool SaysDone { get; }
+
+        bool HasAsked(int program);
+
+        void Withdraw(int program);
+
+        void Clear();
+
+        void Reevaluate(IReadOnlyCollection<int> programs, DateTimeOffset now, ProxyServer server);
     }
 
     private sealed class SharedCommand<TArgs>(string name, TimeSpan? timeout, Func<TArgs, CancellationToken, ValueTask> run) : ISharedCommand
     {
         public SharedCommandBarrier<TArgs> Barrier { get; } = new(name, timeout);
 
+        public bool SaysDone { get; init; }
+
         public ValueTask RunAsync(TArgs args, CancellationToken ct) => run(args, ct);
 
-        public void Reevaluate(IReadOnlyCollection<int> connected, DateTimeOffset now, ProxyServer server)
+        public bool HasAsked(int program) => Barrier.HasAsked(program);
+
+        public void Withdraw(int program) => Barrier.Withdraw(program);
+
+        public void Clear() => Barrier.Clear();
+
+        public void Reevaluate(IReadOnlyCollection<int> programs, DateTimeOffset now, ProxyServer server)
         {
-            if (Barrier.Reevaluate(connected, now) is { Outcome: BarrierOutcome.Fire, Args: { } args } decision)
+            if (Barrier.Reevaluate(programs, now) is { Outcome: BarrierOutcome.Fire, Args: { } args } decision)
             {
                 server.FireInBackground(this, decision, args);
             }

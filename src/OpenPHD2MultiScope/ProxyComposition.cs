@@ -22,4 +22,8 @@ internal static class ProxyComposition
     /// </summary>
     public static OpenPHD2GuiderDevice GuiderDevice(ProxyOptions options)
         => new(DeviceType.Guider, $"{options.Phd2Host}/{options.Phd2Instance}", $"PHD2 #{options.Phd2Instance} on {options.Phd2Host}");
+
+    /// <summary>The same PHD2, for what the driver has no method for.</summary>
+    public static IPhd2 Phd2(ProxyOptions options, TimeProvider timeProvider)
+        => new Phd2Link(options.Phd2Host, ProxyOptions.Phd2Port(options.Phd2Instance), timeProvider);
 }

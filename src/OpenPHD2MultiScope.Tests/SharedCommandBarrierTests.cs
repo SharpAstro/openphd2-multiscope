@@ -92,6 +92,39 @@ public class SharedCommandBarrierTests
     }
 
     [Fact]
+    public void ARequestTakenBackDoesNotCount()
+    {
+        var barrier = new SharedCommandBarrier<string>("stop_capture", timeout: null);
+        barrier.Request(1, "a", [1, 2, 3], T0);
+        barrier.Request(2, "a", [1, 2, 3], T0);
+        barrier.HasAsked(1).ShouldBeTrue();
+
+        barrier.Withdraw(1);
+
+        barrier.HasAsked(1).ShouldBeFalse();
+        barrier.HasAsked(2).ShouldBeTrue();
+        barrier.Request(3, "a", [1, 2, 3], T0).Outcome.ShouldBe(BarrierOutcome.Wait);
+    }
+
+    [Fact]
+    public void ARoundNobodyAsksForAnyMoreIsVoid()
+    {
+        var barrier = new SharedCommandBarrier<string>("stop_capture", timeout: null);
+        barrier.Request(1, "first", [1, 2], T0);
+
+        barrier.Withdraw(1);
+        barrier.IsPending.ShouldBeFalse();
+        barrier.Withdraw(1);
+
+        barrier.Request(2, "second", [1, 2], T0);
+        barrier.Clear();
+        barrier.IsPending.ShouldBeFalse();
+
+        barrier.Request(2, "third", [1, 2], T0);
+        barrier.Request(1, "fourth", [1, 2], T0).Args.ShouldBe("third");
+    }
+
+    [Fact]
     public void WithATimeoutAnOverdueRoundFiresOnReevaluation()
     {
         var barrier = new SharedCommandBarrier<string>("dither", TimeSpan.FromSeconds(60));
