@@ -1,5 +1,6 @@
 using NSubstitute;
 using Shouldly;
+using TianWen.Lib.Devices.Guider;
 using Xunit;
 
 namespace TianWen.OpenPHD2MultiScope.Tests;
@@ -85,21 +86,26 @@ public sealed class ProgramTests : ProxyTest
     [Fact]
     public async Task AProgramOnAnotherComputerIsKnownByTheConnectionItListensOn()
     {
-        var dithered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Guider.DitherAsync(default, default, default, default, default, Arg.Any<CancellationToken>()).ReturnsForAnyArgs(_ =>
-        {
-            dithered.SetResult();
-            return ValueTask.CompletedTask;
-        });
         var there = ConnectAsMany(process: null);
         var here = ConnectAsMany(NewProcess());
 
         await here.AskAsync(Dither);
         await here.AskAsync(Dither);
-        dithered.Task.IsCompleted.ShouldBeFalse();
-        await there.AskAsync(Dither);
+        await DitheredAsync(0);
 
-        await dithered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        await there.AskAsync(Dither);
+        await DitheredAsync(1);
+    }
+
+    /// <summary>The connection it asks over is not one more program to wait for: then PHD2's answer would come too late for it.</summary>
+    [Fact]
+    public async Task AProgramOnAnotherComputerHearsThatPhd2RefusedItsDither()
+    {
+        Guider.DitherAsync(default, default, default, default, default, Arg.Any<CancellationToken>())
+            .ReturnsForAnyArgs(ValueTask.FromException(new GuiderException("not guiding")));
+        var there = ConnectAsMany(process: null);
+
+        (await there.AskAsync(Dither)).GetProperty("error").GetProperty("message").GetString().ShouldBe("not guiding");
     }
 
     [Fact]

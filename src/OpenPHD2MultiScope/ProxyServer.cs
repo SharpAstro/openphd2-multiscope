@@ -534,7 +534,7 @@ internal sealed class ProxyServer
 
         var parameters = request.Params;
         if (request.TryGetParam("recalibrate", 1, out var recalibrate) && recalibrate.ValueKind is JsonValueKind.True
-            && ConnectedPrograms.Any(other => other != program && !other.IsDone) && await AppStateAsync(ct).ConfigureAwait(false) is "Guiding" or "LostLock" or "Paused")
+            && OthersThan(program, client).Any(other => !other.IsDone) && await AppStateAsync(ct).ConfigureAwait(false) is "Guiding" or "LostLock" or "Paused")
         {
             // A calibration moves the star about for minutes. N.I.N.A. asks for none either where PHD2 guides already.
             _logger.LogInformation("{Program} wants a new calibration, but PHD2 already guides for others: it only settles", client);
@@ -645,11 +645,15 @@ internal sealed class ProxyServer
     }
 
     /// <summary>
-    /// The programs a command waits for: those that go on, and those that asked for it. One that is done first would otherwise
-    /// keep the others from dithering, and from stopping for a meridian flip, for the rest of the night.
+    /// Those of the programs that a command waits for: the ones that go on, and the ones that asked for it. One that is done
+    /// first would otherwise keep the others from dithering, and from stopping for a meridian flip, for the rest of the night.
     /// </summary>
-    private IReadOnlyCollection<int> ProgramsFor(ISharedCommand command, ImagingProgram? asking = null)
-        => [.. ConnectedPrograms.Where(program => !program.IsDone || program == asking || command.HasAsked(program.Id)).Select(program => program.Id)];
+    private static IEnumerable<int> WaitedFor(ISharedCommand command, IEnumerable<ImagingProgram> programs)
+        => programs.Where(program => !program.IsDone || command.HasAsked(program.Id)).Select(program => program.Id);
+
+    /// <summary>The programs besides the one that asks. The connection it asks over can be one it has only for that, and is no other program then.</summary>
+    private IEnumerable<ImagingProgram> OthersThan(ImagingProgram program, ClientConnection client)
+        => ConnectedPrograms.Where(other => other != program && other != client.Program);
 
     private async Task<byte[]> RequestSharedAsync<TArgs>(ClientConnection client, RpcRequest request, SharedCommand<TArgs> command, TArgs args, CancellationToken ct)
     {
@@ -668,7 +672,7 @@ internal sealed class ProxyServer
             program.GoesOn();
         }
 
-        var decision = command.Barrier.Request(program.Id, args, ProgramsFor(command, program), _timeProvider.GetUtcNow());
+        var decision = command.Barrier.Request(program.Id, args, [program.Id, .. WaitedFor(command, OthersThan(program, client))], _timeProvider.GetUtcNow());
         switch (decision)
         {
             case { Outcome: BarrierOutcome.Fire, Args: { } fireArgs }:
@@ -698,7 +702,7 @@ internal sealed class ProxyServer
         var now = _timeProvider.GetUtcNow();
         foreach (var command in _sharedCommands)
         {
-            command.Reevaluate(ProgramsFor(command), now, this);
+            command.Reevaluate([.. WaitedFor(command, ConnectedPrograms)], now, this);
         }
     }
 
