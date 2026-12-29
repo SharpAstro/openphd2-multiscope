@@ -59,14 +59,20 @@ others guide and dither on without it, until it uses the guiding again. One that
 for, for ever if need be. So have every sequence end with stopping the guiding, or `--shared-timeout` bound the
 wait: the shared command then happens anyway, whatever it does to the exposures of the others.
 
+To ask what PHD2 does, while it guides for others, counts as using it: N.I.N.A. asks nothing more when it goes on
+with a guiding that it finds. So a program that shows PHD2's state all the time has to disconnect to be done.
+
 ### How the proxy tells programs apart
 
 By the process at the other end of a connection, since N.I.N.A. up to 3.2 opens a new connection for every
 request. It can see that only on the computer it runs on itself, and not on macOS. Elsewhere it takes each
 connection for a program of its own, and still knows a N.I.N.A. up to 3.2 by the connection that it only listens
 on. Only two of those on one other computer look the same: the proxy then waits for ever rather than dither into
-an exposure, and says so in its log. Run it on that computer. Programs behind one tunnel, such as that of ssh, are
-one program to it.
+an exposure, and says so in its log. Run it on that computer.
+
+Programs that reach the proxy through one relay on its computer, such as an ssh tunnel, are one program to it. They
+do not wait for each other, and one's dither comes in the middle of the other's exposure. Have them connect to the
+proxy directly (`--listen 0.0.0.0`).
 
 ### N.I.N.A.
 
@@ -80,6 +86,8 @@ one program to it.
 - When it goes to select a guide star, after a meridian flip, and PHD2 already guides for another program, it shows
   "could not find star", and goes on with the star that PHD2 guides on.
 - Tracking a comet by shifting PHD2's lock position does not go through the proxy.
+
+Other programs, such as SGP and APT, were not tried so far.
 
 ## What is relayed
 

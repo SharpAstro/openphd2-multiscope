@@ -450,8 +450,8 @@ internal sealed class ProxyServer
                 }
 
             case "loop":
-                // Where PHD2 stands still nobody is disturbed: after a meridian flip N.I.N.A. has it loop to select a new star.
-                if (await AppStateAsync(ct).ConfigureAwait(false) is "Stopped" or "Looping")
+                // So nobody is disturbed: after a meridian flip N.I.N.A. has it loop to select a new star.
+                if (GuidesForNobody(await AppStateAsync(ct).ConfigureAwait(false)))
                 {
                     GoesOn(ProgramOf(client));
                     await _loop.RunAsync(true, ct).ConfigureAwait(false);
@@ -460,25 +460,27 @@ internal sealed class ProxyServer
                 return await RequestSharedAsync(client, request, _loop, true, ct).ConfigureAwait(false);
 
             case "stop_capture":
-                switch (await AppStateAsync(ct).ConfigureAwait(false))
                 {
-                    case "Stopped":
-                        {
-                            var program = ProgramOf(client);
-                            program.AsksToStop();
-                            program.SeesTheEnd();
-                            return RpcResponse.Result(id, 0);
-                        }
-
-                    // It guides for nobody, and does not begin to. So it is after a calibration that failed, and until it is
-                    // stopped it takes no new start: N.I.N.A. stops it, and tries again.
-                    case "Looping" or "Selected" when !_underWay:
-                        ProgramOf(client).AsksToStop();
-                        await _stopCapture.RunAsync(true, ct).ConfigureAwait(false);
-                        return RpcResponse.Result(id, 0);
-
-                    default:
+                    var appState = await AppStateAsync(ct).ConfigureAwait(false);
+                    if (!GuidesForNobody(appState))
+                    {
                         return await RequestSharedAsync(client, request, _stopCapture, true, ct).ConfigureAwait(false);
+                    }
+
+                    var program = ProgramOf(client);
+                    IsDone(program);
+                    if (appState is "Stopped")
+                    {
+                        program.SeesTheEnd();
+                    }
+                    else
+                    {
+                        // So it is after a calibration that failed, too, and PHD2 takes no new start then until it is stopped:
+                        // N.I.N.A. stops it, and tries again.
+                        await _stopCapture.RunAsync(true, ct).ConfigureAwait(false);
+                    }
+                    ReevaluateSharedCommands();
+                    return RpcResponse.Result(id, 0);
                 }
 
             case "set_paused":
@@ -578,6 +580,9 @@ internal sealed class ProxyServer
 
     private static string? StateIn(JsonElement answer) => answer.TryGetProperty("result", out var state) && state.ValueKind is JsonValueKind.String ? state.GetString() : null;
 
+    /// <summary>Whether PHD2 neither guides nor calibrates in that state, nor begins to.</summary>
+    private bool GuidesForNobody(string? appState) => appState is "Stopped" || (appState is "Looping" or "Selected" && !_underWay);
+
     private Task<JsonElement> AskPhd2Async(string method, JsonElement? parameters, CancellationToken ct) => InTurnAsync(async () =>
     {
         if (!_guider.Connected)
@@ -615,11 +620,24 @@ internal sealed class ProxyServer
         }
     }
 
-    /// <summary>The program uses the guiding. That replaces all it asked for before.</summary>
-    private void GoesOn(ImagingProgram program)
+    /// <summary>The program uses the guiding, and asks for <paramref name="now"/>, if anything. That replaces all it asked for before.</summary>
+    private void GoesOn(ImagingProgram program, ISharedCommand? now = null)
     {
         program.GoesOn();
-        foreach (var command in _sharedCommands)
+        foreach (var command in _sharedCommands.Where(command => command != now))
+        {
+            command.Withdraw(program.Id);
+        }
+    }
+
+    /// <summary>
+    /// The program asks for the end of the guiding. That, too, replaces what it asked for before, only stopping and
+    /// disconnecting go together. What waited for this program alone has to be looked at again then.
+    /// </summary>
+    private void IsDone(ImagingProgram program)
+    {
+        program.AsksToStop();
+        foreach (var command in _sharedCommands.Where(command => !command.SaysDone))
         {
             command.Withdraw(program.Id);
         }
@@ -658,18 +676,13 @@ internal sealed class ProxyServer
     private async Task<byte[]> RequestSharedAsync<TArgs>(ClientConnection client, RpcRequest request, SharedCommand<TArgs> command, TArgs args, CancellationToken ct)
     {
         var program = ProgramOf(client);
-        // Its newest request replaces the one before. Only stopping and disconnecting go together.
-        foreach (var other in _sharedCommands.Where(other => other != command && !(other.SaysDone && command.SaysDone)))
-        {
-            other.Withdraw(program.Id);
-        }
         if (command.SaysDone)
         {
-            program.AsksToStop();
+            IsDone(program);
         }
         else
         {
-            program.GoesOn();
+            GoesOn(program, command);
         }
 
         var decision = command.Barrier.Request(program.Id, args, [program.Id, .. WaitedFor(command, OthersThan(program, client))], _timeProvider.GetUtcNow());
