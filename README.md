@@ -59,8 +59,9 @@ others guide and dither on without it, until it uses the guiding again. One that
 for, for ever if need be. So have every sequence end with stopping the guiding, or `--shared-timeout` bound the
 wait: the shared command then happens anyway, whatever it does to the exposures of the others.
 
-To ask what PHD2 does, while it guides for others, counts as using it: N.I.N.A. asks nothing more when it goes on
-with a guiding that it finds. So a program that shows PHD2's state all the time has to disconnect to be done.
+When PHD2 has stopped since, and guides again for others, to ask for its state counts as using the guiding, too:
+N.I.N.A. asks nothing more when it goes on with a guiding that it finds. So a program that shows PHD2's state all
+the time has to disconnect to be done.
 
 ### How the proxy tells programs apart
 
@@ -83,6 +84,8 @@ proxy directly (`--listen 0.0.0.0`).
 - "Settle Timeout" is the one to set longer than the other programs' exposures. N.I.N.A. waits 10 s more than that.
 - Its "Stop Guiding" waits until PHD2 has stopped, so until all the other programs have asked for it, too. For that
   reason leave "AF Disable Guiding" and "Disable guiding during filter change" off: they stop the guiding for a moment.
+  When you cancel a sequence during that wait and start it again, the others dither and stop without it until its own
+  first dither.
 - When it goes to select a guide star, after a meridian flip, and PHD2 already guides for another program, it shows
   "could not find star", and goes on with the star that PHD2 guides on.
 - Tracking a comet by shifting PHD2's lock position does not go through the proxy.
