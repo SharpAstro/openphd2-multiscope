@@ -1,8 +1,3 @@
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
-using System.Text.Json;
-using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Shouldly;
 using TianWen.Lib.Devices.Guider;
@@ -11,99 +6,120 @@ using Xunit;
 
 namespace TianWen.OpenPHD2MultiScope.Tests;
 
-public sealed class ProxyDispatchTests : IAsyncDisposable
+public sealed class ProxyDispatchTests : ProxyTest
 {
-    private const string Dither = """{"method":"dither","params":{"amount":5,"raOnly":false,"settle":{"pixels":1.5,"time":10,"timeout":60}},"id":1}""";
-
-    private readonly IGuider _guider = Substitute.For<IGuider>();
-    private readonly ProxyServer _server;
-    private readonly List<IAsyncDisposable> _disposables = [];
-    private int _nextId;
-
-    public ProxyDispatchTests()
-    {
-        _guider.Connected.Returns(true);
-        var options = new ProxyOptions("localhost", 1, IPAddress.Loopback, 0, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
-        _server = new ProxyServer(_guider, options, NullLogger.Instance, TimeProvider.System);
-    }
-
     [Fact]
     public async Task EveryRequestGetsAReplyWithItsId()
     {
-        _guider.GetStatusAsync(Arg.Any<CancellationToken>()).Returns(new ValueTask<(string?, double)>(("Guiding", 0.3)));
-        var client = await ConnectAsync();
+        var client = Connect();
 
-        var reply = await HandleAsync(client, """{"method":"get_app_state","id":42}""");
+        var reply = await AskAsync(client, """{"method":"get_app_state","id":42}""");
 
         reply.GetProperty("id").GetInt32().ShouldBe(42);
         reply.GetProperty("result").GetString().ShouldBe("Guiding");
     }
 
-    [Fact]
-    public async Task APixelScalePhd2DoesNotKnowIsNullAsInItsOwnAnswer()
+    /// <summary>
+    /// The proxy used to answer from what the driver knows: equipment that is always connected, and profiles with numbers of its
+    /// own, where N.I.N.A. remembers PHD2's.
+    /// </summary>
+    [Theory]
+    [InlineData("get_connected", "\"result\":false")]
+    [InlineData("get_profiles", """
+        "result":[{"id":1,"name":"Main"},{"id":4,"name":"Off axis","selected":true}]
+        """)]
+    [InlineData("get_lock_position", "\"result\":[320.55,240.125]")]
+    [InlineData("get_pixel_scale", "\"result\":null")]
+    [InlineData("get_camera_frame_size", """
+        "error":{"code":1,"message":"camera not connected"}
+        """)]
+    [InlineData("get_something_of_a_later_phd2", """
+        "error":{"code":-32601,"message":"method not found"}
+        """)]
+    public async Task AQueryGetsPhd2sOwnAnswer(string method, string answer)
     {
-        _guider.PixelScaleAsync(Arg.Any<CancellationToken>()).Returns(double.NaN);
-        var client = await ConnectAsync();
+        Phd2.Answers[method] = answer;
+        var client = Connect();
 
-        var reply = await HandleAsync(client, """{"method":"get_pixel_scale","id":4}""");
+        var reply = await AskAsync(client, $$"""{"method":"{{method}}","id":"a"}""");
 
-        reply.TryGetProperty("error", out _).ShouldBeFalse();
-        reply.GetProperty("result").ValueKind.ShouldBe(JsonValueKind.Null);
+        reply.GetRawText().ShouldBe($$"""{"jsonrpc":"2.0",{{answer.Trim()}},"id":"a"}""");
+    }
+
+    [Fact]
+    public async Task AQueryKeepsItsParameters()
+    {
+        var client = Connect();
+
+        await AskAsync(client, """{"method":"get_algo_param","params":["ra","minMove"],"id":4}""");
+
+        Phd2.Asked.ShouldBe(["""get_algo_param ["ra","minMove"]"""]);
+    }
+
+    /// <summary>N.I.N.A. uses both, and PHD2 refuses them itself where they would disturb the others.</summary>
+    [Theory]
+    [InlineData("""{"method":"find_star","params":{"roi":[10,20,30,40]},"id":1}""", """find_star {"roi":[10,20,30,40]}""")]
+    [InlineData("""{"method":"set_profile","params":[4],"id":1}""", "set_profile [4]")]
+    public async Task WhatPhd2RefusesItselfWhereItWouldDisturbIsPassedOn(string line, string asked)
+    {
+        var client = Connect();
+        Connect();
+
+        (await AskAsync(client, line)).GetProperty("result").GetInt32().ShouldBe(0);
+
+        Phd2.Asked.ShouldBe([asked]);
     }
 
     [Fact]
     public async Task AnUnsupportedMethodIsAnErrorNotSilence()
     {
-        var client = await ConnectAsync();
+        var client = Connect();
 
-        var reply = await HandleAsync(client, """{"method":"find_star","id":3}""");
+        var reply = await AskAsync(client, """{"method":"set_lock_position","params":[1,2],"id":3}""");
 
         reply.GetProperty("error").GetProperty("code").GetInt32().ShouldBe(-32601);
         reply.GetProperty("id").GetInt32().ShouldBe(3);
+        Phd2.Asked.ShouldBeEmpty();
     }
 
     [Fact]
     public async Task AMalformedLineIsAnErrorAndTheClientStaysUsable()
     {
-        var client = await ConnectAsync();
+        var client = Connect();
 
-        (await HandleAsync(client, "{not json")).GetProperty("error").GetProperty("code").GetInt32().ShouldBe(-32700);
-        (await HandleAsync(client, """{"method":"get_connected","id":2}""")).GetProperty("result").GetBoolean().ShouldBeTrue();
+        (await AskAsync(client, "{not json")).GetProperty("error").GetProperty("code").GetInt32().ShouldBe(-32700);
+        (await AskAsync(client, """{"method":"get_exposure","id":2}""")).GetProperty("result").GetInt32().ShouldBe(0);
     }
 
     [Fact]
     public async Task ANotificationGetsNoReply()
     {
-        var client = await ConnectAsync();
-        _server.Register(client);
+        var client = Connect();
 
-        (await _server.HandleLineAsync(client, """{"method":"stop_capture"}""", TestContext.Current.CancellationToken)).ShouldBeNull();
+        (await Server.HandleLineAsync(client, """{"method":"stop_capture"}""", TestContext.Current.CancellationToken)).ShouldBeNull();
     }
 
     [Fact]
     public async Task DitherWaitsForEveryConnectedClientThenDithersOnce()
     {
-        var first = await ConnectAsync();
-        var second = await ConnectAsync();
-        _server.Register(first);
-        _server.Register(second);
+        var first = Connect();
+        var second = Connect();
 
-        (await HandleAsync(first, Dither)).GetProperty("result").GetInt32().ShouldBe(0);
-        await _guider.DidNotReceiveWithAnyArgs().DitherAsync(default, default, default, default, default, Arg.Any<CancellationToken>());
+        (await AskAsync(first, Dither)).GetProperty("result").GetInt32().ShouldBe(0);
+        await Guider.DidNotReceiveWithAnyArgs().DitherAsync(default, default, default, default, default, Arg.Any<CancellationToken>());
 
-        (await HandleAsync(second, Dither)).GetProperty("result").GetInt32().ShouldBe(0);
-        await _guider.Received(1).DitherAsync(5, 1.5, 10, 60, false, Arg.Any<CancellationToken>());
+        (await AskAsync(second, Dither)).GetProperty("result").GetInt32().ShouldBe(0);
+        await Guider.Received(1).DitherAsync(5, 1.5, 10, 60, false, Arg.Any<CancellationToken>());
     }
 
     [Fact]
     public async Task ADitherPhd2RefusesIsReportedToTheClientThatCompletedTheRound()
     {
-        _guider.DitherAsync(default, default, default, default, default, Arg.Any<CancellationToken>())
+        Guider.DitherAsync(default, default, default, default, default, Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(ValueTask.FromException(new GuiderException("not guiding")));
-        var client = await ConnectAsync();
-        _server.Register(client);
+        var client = Connect();
 
-        var reply = await HandleAsync(client, Dither);
+        var reply = await AskAsync(client, Dither);
 
         reply.GetProperty("error").GetProperty("message").GetString().ShouldBe("not guiding");
     }
@@ -111,28 +127,12 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
     [Fact]
     public async Task OneClientStoppingDoesNotStopGuidingForTheOthers()
     {
-        var first = await ConnectAsync();
-        var second = await ConnectAsync();
-        _server.Register(first);
-        _server.Register(second);
+        var first = Connect();
+        var second = Connect();
 
-        await HandleAsync(first, """{"method":"stop_capture","id":1}""");
+        await AskAsync(first, """{"method":"stop_capture","id":1}""");
 
-        await _guider.DidNotReceiveWithAnyArgs().StopCaptureAsync(default, Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task GuidingStartsAtOnceForAnyClient()
-    {
-        var first = await ConnectAsync();
-        var second = await ConnectAsync();
-        _server.Register(first);
-        _server.Register(second);
-
-        var reply = await HandleAsync(first, """{"method":"guide","params":[{"pixels":1.5,"time":10,"timeout":60},false],"id":5}""");
-
-        reply.GetProperty("result").GetInt32().ShouldBe(0);
-        await _guider.Received(1).GuideAsync(1.5, 10, 60, Arg.Any<CancellationToken>());
+        await Guider.DidNotReceiveWithAnyArgs().StopCaptureAsync(default, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -141,7 +141,7 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
         // As the driver does: it knows only the newest settle, and hands out the end of one once.
         SettleProgress? newest = null;
         var phd2 = new OpenPHD2GuiderDevice(new Uri("Guider://OpenPHD2GuiderDevice/localhost/1"));
-        _guider.GetSettleProgressAsync(Arg.Any<CancellationToken>()).Returns(_ =>
+        Guider.GetSettleProgressAsync(Arg.Any<CancellationToken>()).Returns(_ =>
         {
             var progress = newest;
             newest = progress is { Done: true } ? null : progress;
@@ -150,7 +150,7 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
         void Phd2Says(string name, SettleProgress progress)
         {
             newest = progress;
-            _guider.GuiderStateChangedEvent += Raise.EventWith(_guider, new GuiderStateChangedEventArgs(phd2, name, "Unknown"));
+            Guider.GuiderStateChangedEvent += Raise.EventWith(Guider, new GuiderStateChangedEventArgs(phd2, name, "Unknown"));
         }
 
         Phd2Says("Settling", Step(distance: 4));
@@ -173,62 +173,19 @@ public sealed class ProxyDispatchTests : IAsyncDisposable
     [Theory]
     [InlineData("""{"method":"dither","params":{"amount":5},"id":1}""")]
     [InlineData("""{"method":"dither","params":{"amount":-1,"settle":{"pixels":1.5,"time":10,"timeout":60}},"id":1}""")]
-    [InlineData("""{"method":"guide","params":{},"id":1}""")]
     [InlineData("""{"method":"set_paused","params":["yes"],"id":1}""")]
     [InlineData("""{"method":"set_connected","id":1}""")]
     public async Task BadParamsAreAnInvalidParamsError(string line)
     {
-        var client = await ConnectAsync();
-        _server.Register(client);
+        var client = Connect();
 
-        (await HandleAsync(client, line)).GetProperty("error").GetProperty("code").GetInt32().ShouldBe(-32602);
-    }
-
-    private async Task<JsonElement> HandleAsync(ClientConnection client, string line)
-    {
-        var reply = await _server.HandleLineAsync(client, line, TestContext.Current.CancellationToken);
-        reply.ShouldNotBeNull();
-        var text = Encoding.UTF8.GetString(reply);
-        text.ShouldEndWith("\r\n");
-        using var doc = JsonDocument.Parse(text);
-        return doc.RootElement.Clone();
+        (await AskAsync(client, line)).GetProperty("error").GetProperty("code").GetInt32().ShouldBe(-32602);
     }
 
     /// <summary>Takes the next thing the driver said off the queue, as the server does, and gives what the clients get of it.</summary>
     private async Task<PhdEvent?> RelayNextAsync()
     {
-        _server.Notifications.TryRead(out var notification).ShouldBeTrue();
-        return await _server.ToEventAsync(notification.ShouldNotBeNull(), TestContext.Current.CancellationToken);
-    }
-
-    /// <summary>A real loopback connection, so a <see cref="ClientConnection"/> has a socket.</summary>
-    private async Task<ClientConnection> ConnectAsync()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var remote = new TcpClient();
-        _disposables.Add(new AsyncDisposableAdapter(remote));
-        var accept = listener.AcceptTcpClientAsync(TestContext.Current.CancellationToken);
-        await remote.ConnectAsync((IPEndPoint)listener.LocalEndpoint, TestContext.Current.CancellationToken);
-        var client = new ClientConnection(Interlocked.Increment(ref _nextId), await accept, TimeSpan.FromSeconds(5), NullLogger.Instance);
-        _disposables.Add(client);
-        return client;
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        foreach (var disposable in _disposables)
-        {
-            await disposable.DisposeAsync();
-        }
-    }
-
-    private sealed class AsyncDisposableAdapter(IDisposable inner) : IAsyncDisposable
-    {
-        public ValueTask DisposeAsync()
-        {
-            inner.Dispose();
-            return ValueTask.CompletedTask;
-        }
+        Server.Notifications.TryRead(out var notification).ShouldBeTrue();
+        return await Server.ToEventAsync(notification.ShouldNotBeNull(), TestContext.Current.CancellationToken);
     }
 }

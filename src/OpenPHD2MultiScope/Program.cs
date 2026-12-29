@@ -53,7 +53,7 @@ await using (guider)
 {
     try
     {
-        await new ProxyServer(guider, options, logger, TimeProvider.System).RunAsync(lifetime.ApplicationStopping);
+        await new ProxyServer(guider, ProxyComposition.Phd2(options, TimeProvider.System), options, logger, TimeProvider.System).RunAsync(lifetime.ApplicationStopping);
     }
     catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
     {

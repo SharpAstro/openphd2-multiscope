@@ -98,6 +98,18 @@ internal sealed class RpcRequest : IDisposable
         }
     }
 
+    /// <summary>The line that puts a request to PHD2.</summary>
+    public static byte[] Write(string method, JsonElement? parameters) => RpcMessage.Write(writer =>
+    {
+        writer.WriteString("method", method);
+        if (parameters is { } value)
+        {
+            writer.WritePropertyName("params");
+            value.WriteTo(writer);
+        }
+        writer.WriteNumber("id", 1);
+    });
+
     public void Dispose() => _document.Dispose();
 }
 
@@ -105,18 +117,16 @@ internal sealed record RpcError(int Code, string Message)
 {
     public static readonly RpcError ParseError = new(-32700, "Parse error");
     public static readonly RpcError InvalidRequest = new(-32600, "Invalid request");
-    public static RpcError MethodNotFound(string method) => new(-32601, $"Method {method} is not supported by openphd2-multiscope");
+    public static RpcError MethodNotFound(string method) => new(-32601, $"openphd2-multiscope does not pass on {method}, which could disturb the other programs");
     public static RpcError InvalidParams(string message) => new(-32602, message);
 
     /// <summary>PHD2's own code for a command it refused (it uses 1 for most failures).</summary>
     public static RpcError Failed(string message) => new(1, message);
 }
 
-/// <summary>Writes the response lines PHD2 sends, each terminated by CRLF.</summary>
+/// <summary>Writes the response lines PHD2 sends.</summary>
 internal static class RpcResponse
 {
-    private static readonly byte[] CrLf = "\r\n"u8.ToArray();
-
     public static byte[] Result(JsonElement? id, Action<Utf8JsonWriter> writeResult) => Write(id, writer =>
     {
         writer.WritePropertyName("result");
@@ -133,26 +143,47 @@ internal static class RpcResponse
         writer.WriteEndObject();
     });
 
-    private static byte[] Write(JsonElement? id, Action<Utf8JsonWriter> writeBody)
+    /// <summary>PHD2's own answer, a result or an error, for the request with that id.</summary>
+    public static byte[] Of(JsonElement? id, JsonElement answer)
+        => answer.TryGetProperty("error", out var error) ? Write(id, writer => Copy(writer, "error", error))
+            : answer.TryGetProperty("result", out var result) ? Write(id, writer => Copy(writer, "result", result))
+            : Error(id, RpcError.Failed("PHD2 answered with neither a result nor an error"));
+
+    private static void Copy(Utf8JsonWriter writer, string name, JsonElement value)
+    {
+        writer.WritePropertyName(name);
+        value.WriteTo(writer);
+    }
+
+    private static byte[] Write(JsonElement? id, Action<Utf8JsonWriter> writeBody) => RpcMessage.Write(writer =>
+    {
+        writer.WriteString("jsonrpc", "2.0");
+        writeBody(writer);
+        writer.WritePropertyName("id");
+        if (id is { } idValue)
+        {
+            idValue.WriteTo(writer);
+        }
+        else
+        {
+            writer.WriteNullValue();
+        }
+    });
+}
+
+/// <summary>One message is one JSON object on a line of its own, terminated by CRLF.</summary>
+internal static class RpcMessage
+{
+    public static byte[] Write(Action<Utf8JsonWriter> writeProperties)
     {
         var buffer = new ArrayBufferWriter<byte>(128);
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
-            writer.WriteString("jsonrpc", "2.0");
-            writeBody(writer);
-            writer.WritePropertyName("id");
-            if (id is { } idValue)
-            {
-                idValue.WriteTo(writer);
-            }
-            else
-            {
-                writer.WriteNullValue();
-            }
+            writeProperties(writer);
             writer.WriteEndObject();
         }
-        buffer.Write(CrLf);
+        buffer.Write("\r\n"u8);
         return buffer.WrittenSpan.ToArray();
     }
 }

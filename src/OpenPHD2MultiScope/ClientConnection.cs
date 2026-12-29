@@ -5,22 +5,38 @@ using Microsoft.Extensions.Logging;
 namespace TianWen.OpenPHD2MultiScope;
 
 /// <summary>
-/// One connected imaging program. Replies and broadcast events are written from different
-/// tasks, so every write takes <see cref="_writeGate"/>: two unguarded writes interleave their
-/// bytes and corrupt both lines. A write that does not finish within the write timeout drops the
-/// client, so one stalled program cannot hold up the events every other one is waiting for.
+/// One connection of an imaging program, which can have several (<see cref="Program"/>). Replies
+/// and broadcast events are written from different tasks, so every write takes
+/// <see cref="_writeGate"/>: two unguarded writes interleave their bytes and corrupt both lines. A
+/// write that does not finish within the write timeout drops the client, so one stalled program
+/// cannot hold up the events every other one is waiting for.
 /// </summary>
-internal sealed class ClientConnection(int id, TcpClient tcpClient, TimeSpan writeTimeout, ILogger logger) : IAsyncDisposable
+internal sealed class ClientConnection(int id, Stream stream, IPEndPoint? remote, IPEndPoint? local, TimeSpan writeTimeout, ILogger logger) : IAsyncDisposable
 {
-    private readonly NetworkStream _stream = tcpClient.GetStream();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private int _closed;
+    private int _requests;
+
+    public ClientConnection(int id, Socket socket, TimeSpan writeTimeout, ILogger logger)
+        : this(id, new NetworkStream(socket, ownsSocket: true), socket.RemoteEndPoint as IPEndPoint, socket.LocalEndPoint as IPEndPoint, writeTimeout, logger)
+    {
+    }
 
     public int Id { get; } = id;
 
-    public EndPoint? RemoteEndPoint { get; } = tcpClient.Client.RemoteEndPoint;
+    public IPEndPoint? RemoteEndPoint { get; } = remote;
 
-    public Stream Stream => _stream;
+    public IPEndPoint? LocalEndPoint { get; } = local;
+
+    /// <summary>The program at the other end. It has the <see cref="Id"/> of the first connection it had.</summary>
+    public ImagingProgram Program { get; set; } = new(id, process: null);
+
+    /// <summary>How many requests came over it so far.</summary>
+    public int Requests => Volatile.Read(ref _requests);
+
+    public void CountRequest() => Interlocked.Increment(ref _requests);
+
+    public Stream Stream => stream;
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
@@ -39,7 +55,7 @@ internal sealed class ClientConnection(int id, TcpClient tcpClient, TimeSpan wri
             await _writeGate.WaitAsync(timeout.Token).ConfigureAwait(false);
             try
             {
-                await _stream.WriteAsync(line, timeout.Token).ConfigureAwait(false);
+                await stream.WriteAsync(line, timeout.Token).ConfigureAwait(false);
                 return true;
             }
             finally
@@ -66,16 +82,15 @@ internal sealed class ClientConnection(int id, TcpClient tcpClient, TimeSpan wri
     {
         if (Interlocked.Exchange(ref _closed, 1) == 0)
         {
-            tcpClient.Close();
+            stream.Dispose();
         }
     }
 
     public ValueTask DisposeAsync()
     {
         Close();
-        tcpClient.Dispose();
         return ValueTask.CompletedTask;
     }
 
-    public override string ToString() => $"#{Id} {RemoteEndPoint}";
+    public override string ToString() => Program.Process is { } process ? process.ToString() : $"#{Id} {RemoteEndPoint}";
 }
