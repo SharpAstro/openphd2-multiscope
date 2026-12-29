@@ -672,8 +672,8 @@ internal sealed class ProxyServer
     /// <summary>
     /// The programs besides the one that asks. The connection it asks over can be one it has only for that, and is no other
     /// program then. A second one of that kind, open at the same moment, does count: it looks like a program that has just
-    /// begun, and to wait for one too many ruins no exposure. What was asked for then happens as soon as that one closes, only
-    /// that PHD2 refused it is not told any more.
+    /// begun, and one too many ruins no exposure. A shared command then runs when that one closes, so that a refusal by PHD2
+    /// is only in the log. A new calibration is left out, as it is where PHD2 guides for others.
     /// </summary>
     private IEnumerable<ImagingProgram> OthersThan(ImagingProgram program, ClientConnection client)
         => ConnectedPrograms.Where(other => other != program && other != client.Program);
